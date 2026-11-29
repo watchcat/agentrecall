@@ -398,7 +398,7 @@ export async function loadList(state, fetchImpl = globalThis.fetch) {
     } else {
       response = await apiRequest("/braindump/api/search", {
         method: "POST",
-        body: { ...common, include_expired: state.filters.includeExpired, query, mode: state.searchMode },
+        body: { ...common, limit: 20, include_expired: state.filters.includeExpired, query, mode: state.searchMode },
         csrfToken: state.csrfToken,
         fetchImpl,
       });

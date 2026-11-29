@@ -195,6 +195,7 @@ test("w08_search_feedback_distinguishes_catalog_lexical_semantic_hybrid_and_hone
   assert.equal(lexicalRequest.body.mode, "lexical");
   assert.equal(lexicalRequest.body.namespace, "personal");
   assert.equal(lexicalRequest.body.include_expired, false);
+  assert.equal(lexicalRequest.body.limit, 20);
   assert.deepEqual(Object.keys(lexicalRequest.body).sort(), ["cursor", "include_expired", "limit", "mode", "namespace", "query"]);
   setSearchMode(state, "semantic");
   await loadList(state, fetchImpl);

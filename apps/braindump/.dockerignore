@@ -1,0 +1,6 @@
+# Deny everything, then allow only reviewed build inputs.
+*
+!Cargo.toml
+!Cargo.lock
+!src/**
+!static/**

@@ -1,0 +1,44 @@
+# BrainDump companion; rendered by deploy-k8s.sh --with-braindump. No PVC, no database, no model.
+# JSON documents (valid YAML) so offline tests can parse them with the standard library.
+{"apiVersion": "apps/v1", "kind": "Deployment",
+ "metadata": {"name": "braindump", "namespace": "agentrecall", "labels": {"app": "braindump"}},
+ "spec": {"replicas": 1, "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1}},
+  "selector": {"matchLabels": {"app": "braindump"}},
+  "template": {"metadata": {"labels": {"app": "braindump"}},
+   "spec": {"automountServiceAccountToken": false, "enableServiceLinks": false, "terminationGracePeriodSeconds": 20,
+    "nodeSelector": {"kubernetes.io/arch": "amd64"},
+    "securityContext": {"runAsNonRoot": true, "runAsUser": 10001, "runAsGroup": 10001, "seccompProfile": {"type": "RuntimeDefault"}},
+    "containers": [{"name": "braindump", "image": "__BRAINDUMP_IMAGE__", "imagePullPolicy": "Never",
+     "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "runAsNonRoot": true, "capabilities": {"drop": ["ALL"]}},
+     "ports": [{"name": "http", "containerPort": 8080, "protocol": "TCP"}],
+     "env": [
+      {"name": "BRAINDUMP_BIND", "value": "0.0.0.0:8080"},
+      {"name": "BRAINDUMP_PUBLIC_ORIGIN", "value": "https://__HOSTNAME__"},
+      {"name": "BRAINDUMP_UPSTREAM_URL", "value": "http://agentrecall.agentrecall.svc.cluster.local:8789"},
+      {"name": "BRAINDUMP_UPSTREAM_CONCURRENCY", "value": "4"},
+      {"name": "BRAINDUMP_UPSTREAM_TIMEOUT", "value": "20s"},
+      {"name": "BRAINDUMP_LOGIN_SECRET", "valueFrom": {"secretKeyRef": {"name": "braindump-runtime", "key": "login-secret"}}},
+      {"name": "BRAINDUMP_UPSTREAM_TOKEN", "valueFrom": {"secretKeyRef": {"name": "braindump-runtime", "key": "upstream-token"}}}],
+     "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}},
+     "startupProbe": {"httpGet": {"path": "/healthz", "port": 8080, "scheme": "HTTP"}, "periodSeconds": 2, "timeoutSeconds": 1, "failureThreshold": 30},
+     "readinessProbe": {"httpGet": {"path": "/healthz", "port": 8080, "scheme": "HTTP"}, "periodSeconds": 5, "timeoutSeconds": 2, "failureThreshold": 3},
+     "livenessProbe": {"httpGet": {"path": "/healthz", "port": 8080, "scheme": "HTTP"}, "periodSeconds": 20, "timeoutSeconds": 2, "failureThreshold": 3},
+     "volumeMounts": [{"name": "tmp", "mountPath": "/tmp"}]}],
+    "volumes": [{"name": "tmp", "emptyDir": {"sizeLimit": "16Mi"}}]}}}}
+---
+{"apiVersion": "v1", "kind": "Service",
+ "metadata": {"name": "braindump", "namespace": "agentrecall", "labels": {"app": "braindump"}},
+ "spec": {"type": "ClusterIP", "selector": {"app": "braindump"},
+  "ports": [{"name": "http", "protocol": "TCP", "port": 8080, "targetPort": 8080}]}}
+---
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+ "metadata": {"name": "braindump", "namespace": "agentrecall", "labels": {"app": "braindump"}},
+ "spec": {"podSelector": {"matchLabels": {"app": "braindump"}}, "policyTypes": ["Ingress", "Egress"],
+  "ingress": [{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                         "podSelector": {"matchLabels": {"app.kubernetes.io/name": "traefik"}}}],
+               "ports": [{"protocol": "TCP", "port": 8080}]}],
+  "egress": [
+   {"to": [{"podSelector": {"matchLabels": {"app": "agentrecall"}}}], "ports": [{"protocol": "TCP", "port": 8789}]},
+   {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]}}

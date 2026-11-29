@@ -133,3 +133,18 @@ Final semantic verification passed **104 offline tests**, Bash syntax, ShellChec
 See [the semantic provisioning report](../../docs/native-semantic-deployment.md) for the successful real AMD64/denied-egress probes, 6-second cached startup, measured 1.10GiB offline peak, and the separate live rollout boundary.
 
 See [the deployment report](../../docs/native-k3s-deployment.md) for actual artifact provenance, synthetic/restart/local-recovery tests and remaining Hermes/Cue integration gates.
+
+## Optional BrainDump web companion
+
+Pass `--with-braindump` (or set `AGENTRECALL_WITH_BRAINDUMP=true` in the mode-`0600` `.env`) to deploy the stateless `apps/braindump` companion behind `https://<AGENTRECALL_DOMAIN>/braindump/`. The companion runs as nonroot UID/GID `10001` with a read-only root filesystem, `64Mi`/`100m` requests and `256Mi`/`500m` limits, no PVC or model mount, Traefik-only ingress on TCP `8080`, and egress restricted to native `agentrecall:8789` and cluster DNS.
+
+Required `.env` keys when enabled: `AGENTRECALL_BRAINDUMP_IMAGE` (`braindump:<tag>`, not `latest`), optional `AGENTRECALL_BRAINDUMP_IMAGE_CONFIG_DIGEST`, `AGENTRECALL_BRAINDUMP_MCP_TOKEN` (distinct 32+ char bearer), `AGENTRECALL_BRAINDUMP_LOGIN_SECRET` (32+ random bytes encoded as hex or base64), `AGENTRECALL_BRAINDUMP_OWNER_ID` (`jacob`), `AGENTRECALL_BRAINDUMP_CLIENT_ID` (`braindump-operator`), and `AGENTRECALL_BRAINDUMP_NAMESPACES` (`hermes,shared`). When upgrading `AGENTRECALL_IMAGE` while reusing an existing semantic model cache, pin `AGENTRECALL_MODEL_IMAGE` and `AGENTRECALL_MODEL_IMAGE_CONFIG_DIGEST` to the provisioning image.
+
+```bash
+./deploy-k8s.sh --profile semantic --with-braindump --dry-run
+./deploy-k8s.sh --profile semantic --with-braindump --stage-images
+./deploy-k8s.sh --profile semantic --with-braindump
+./deploy-k8s.sh --profile semantic --with-braindump --check
+```
+
+`--stage-images` builds/imports absent native and companion tags from allowlisted contexts and runs a denied-egress read-only `--probe-offline` smoke Job for a new native image against the pinned model cache without touching live workloads or Secrets. Rollout patches only `data.tokens.json` in `Secret/agentrecall-runtime` to add `braindump-operator`, preserving all prior records, `cursor-key`, and the Secret UID, and refuses implicit removal on later invocations. See [docs/braindump.md](../../docs/braindump.md) for full architecture, authentication, rollback, and limitation details.

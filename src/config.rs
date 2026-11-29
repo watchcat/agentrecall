@@ -26,6 +26,7 @@ pub struct Config {
     pub trusted_replica_id: Option<String>,
     pub embedding_provider: Option<String>,
     pub embedding_cache_dir: PathBuf,
+    pub braindump_api_enabled: bool,
 }
 
 impl Config {
@@ -133,6 +134,14 @@ impl Config {
                 .unwrap_or_else(|_| "./data/models".to_owned()),
         );
 
+        let braindump_api_enabled = match env::var("AGENTRECALL_BRAINDUMP_API_ENABLED") {
+            Ok(value) => parse_braindump_api_enabled(Some(&value))?,
+            Err(env::VarError::NotPresent) => parse_braindump_api_enabled(None)?,
+            Err(env::VarError::NotUnicode(_)) => {
+                bail!("AGENTRECALL_BRAINDUMP_API_ENABLED must be exactly true or false")
+            }
+        };
+
         Ok(Self {
             bind,
             db_path,
@@ -150,6 +159,7 @@ impl Config {
             trusted_replica_id,
             embedding_provider,
             embedding_cache_dir,
+            braindump_api_enabled,
         })
     }
 }
@@ -235,9 +245,27 @@ fn parse_cursor_signing_keys(
     }
 }
 
+fn parse_braindump_api_enabled(value: Option<&str>) -> anyhow::Result<bool> {
+    match value {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => bail!("AGENTRECALL_BRAINDUMP_API_ENABLED must be exactly true or false"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn braindump_api_flag_defaults_off_and_accepts_only_exact_booleans() {
+        assert!(!parse_braindump_api_enabled(None).expect("unset flag defaults off"));
+        assert!(!parse_braindump_api_enabled(Some("false")).expect("false flag"));
+        assert!(parse_braindump_api_enabled(Some("true")).expect("true flag"));
+        for invalid in ["", "TRUE", "False", "1", " true", "false "] {
+            assert!(parse_braindump_api_enabled(Some(invalid)).is_err());
+        }
+    }
 
     #[test]
     fn previous_cursor_settings_require_a_pair_and_an_explicit_current_key() {

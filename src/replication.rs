@@ -469,6 +469,7 @@ pxyEBI5NnfQ4Pb7C8KOhf5Jurr7Q22toifIScm7zSlHN2LAPJiT/0uhJ
             trusted_replica_id: Some(trusted_replica_id.to_owned()),
             embedding_provider: None,
             embedding_cache_dir: directory.join(format!("{replica_id}-models")),
+            braindump_api_enabled: false,
         };
         build_app(
             AppState::new(config, auth, MemoryService::new(store, vec![3; 32])),

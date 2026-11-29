@@ -12,3 +12,4 @@ __pycache__/
 !.env.k8s.example
 config/tokens.json
 config/*.secret
+apps/braindump/target/

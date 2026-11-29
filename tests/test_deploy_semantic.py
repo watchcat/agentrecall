@@ -238,6 +238,19 @@ class SemanticTests(unittest.TestCase):
         with self.assertRaises(self.deploy.DeployError):
             self.deploy.private_readiness(remote, {'service': {'spec': {'clusterIP': '10.43.0.10'}}}, self.cfg)
 
+    def test_model_image_pin_preserves_contract_across_new_runtime_image(self):
+        upgraded = self.deploy.configuration({
+            **self.raw,
+            'AGENTRECALL_IMAGE': 'agentrecall:new-runtime-tag',
+            'AGENTRECALL_IMAGE_CONFIG_DIGEST': 'sha256:' + 'b' * 64,
+            'AGENTRECALL_MODEL_IMAGE': self.raw['AGENTRECALL_IMAGE'],
+            'AGENTRECALL_MODEL_IMAGE_CONFIG_DIGEST': self.raw['AGENTRECALL_IMAGE_CONFIG_DIGEST'],
+        }, 'semantic')
+        self.sem.prepare(ROOT, upgraded)
+        self.assertEqual(upgraded['MODEL_CONTRACT'], self.cfg['MODEL_CONTRACT'])
+        workload, _ = self.deploy.render_manifests(ROOT, upgraded)
+        self.assertIn('"image": "agentrecall:new-runtime-tag"', workload)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,6 +23,7 @@ A future managed Cloudflare node was documented in [ADR-001](docs/adr/0001-manag
 - An optional loopback-only router for Hermes that prefers the local service and uses the cloud route only under narrowly defined connection-failure conditions.
 - A scripted single-node deployment (`scripts/local-deploy.sh`) that installs, inspects, backs up, and removes a loopback-only service plus router, with locally generated `0600` secrets that are never printed.
 - A native k3s deployment script (`deploy-k8s.sh`) with private dotenv configuration, explicit semantic model provisioning, HTTPS-only ingress and optional receiver pairing.
+- An optional private Rust/Axum web companion (`apps/braindump`) for structural namespace browsing, revision-checked editing, tags, duplication, explicit lexical/semantic/hybrid search, and per-item namespace copy/move; see [the BrainDump guide](docs/braindump.md).
 
 ## Architecture
 
@@ -164,6 +165,8 @@ With the tested image imported and the semantic model cache separately provision
 ```
 
 Use the separate `--profile semantic --provision-model` command only for intentional model preparation. The current private `.env` still defaults to lexical: **always pass `--profile semantic` for this cloud deployment**. Receiver pairing uses a dedicated replication Secret and exact HTTPS route; the local peer trio is configured separately, never as cloud outbound settings in root `.env`.
+
+To include the optional BrainDump web companion (`/braindump/`) on the same HTTPS host with additive `braindump-operator` credentials and image-only pre-staging, see [docs/braindump.md](docs/braindump.md) and [deploy/k3s/README.md](deploy/k3s/README.md#optional-braindump-web-companion).
 
 | | Variant 1 | Variant 2 |
 | --- | --- | --- |

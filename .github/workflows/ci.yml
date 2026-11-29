@@ -53,6 +53,24 @@ jobs:
       - name: Audit dependencies for advisories
         run: cargo audit --ignore RUSTSEC-2026-0543
 
+      - name: Check BrainDump companion formatting
+        run: cargo fmt --manifest-path apps/braindump/Cargo.toml --all -- --check
+
+      - name: Check BrainDump companion targets
+        run: cargo check --locked --manifest-path apps/braindump/Cargo.toml --all-targets
+
+      - name: Run BrainDump companion tests
+        run: cargo test --locked --manifest-path apps/braindump/Cargo.toml
+
+      - name: Run BrainDump companion strict Clippy
+        run: cargo clippy --locked --manifest-path apps/braindump/Cargo.toml --all-targets -- -D warnings
+
+      - name: Check BrainDump ES modules and state tests
+        run: |
+          node --check apps/braindump/static/js/app.mjs
+          node --check apps/braindump/static/js/state.mjs
+          node --test apps/braindump/tests/*.test.mjs
+
   shell:
     name: Deployment script checks
     runs-on: ubuntu-latest
@@ -61,10 +79,18 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check the shell syntax
-        run: bash -n scripts/local-deploy.sh
+        run: |
+          bash -n scripts/local-deploy.sh
+          bash -n deploy-k8s.sh
+          bash -n deploy/k3s/model-cache.sh
 
       - name: Run ShellCheck
-        run: shellcheck scripts/local-deploy.sh
+        run: shellcheck scripts/local-deploy.sh deploy-k8s.sh deploy/k3s/model-cache.sh
 
       - name: Run deployment lifecycle tests
         run: bash tests/local-deploy.sh
+
+      - name: Run k3s deployment and model-cache unit tests
+        run: |
+          python3 -m unittest discover -s tests -p 'test_deploy*.py'
+          python3 -m unittest discover -s tests -p 'test_model_cache.py'

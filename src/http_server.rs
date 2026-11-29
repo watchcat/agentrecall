@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+use crate::braindump_api;
+use tokio::sync::Semaphore;
+
 use axum::{
     Json, Router,
     body::Body,
@@ -31,6 +34,7 @@ pub struct AppState {
     pub auth: AuthStore,
     pub memory: MemoryService,
     pub rate_limiter: RateLimiter,
+    pub braindump_admission: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -40,6 +44,7 @@ impl AppState {
             auth,
             memory,
             rate_limiter: RateLimiter::new(120),
+            braindump_admission: Arc::new(Semaphore::new(4)),
         }
     }
 }
@@ -74,8 +79,10 @@ pub fn build_app(state: AppState, cancellation_token: CancellationToken) -> Rout
                 authenticate_mcp,
             ));
 
+    let braindump_routes = braindump_api::routes(state.clone());
     Router::new()
         .merge(mcp_routes)
+        .merge(braindump_routes)
         .route("/health/live", get(liveness))
         .route("/health/ready", get(readiness))
         .route("/metrics", get(metrics))
@@ -91,6 +98,7 @@ pub fn build_app(state: AppState, cancellation_token: CancellationToken) -> Rout
             StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(30),
         ))
+        .layer(middleware::from_fn(braindump_api::no_store))
         .with_state(state)
 }
 
@@ -382,6 +390,7 @@ mod tests {
             trusted_replica_id: Some("local-stable".into()),
             embedding_provider: None,
             embedding_cache_dir: directory.path().join("models"),
+            braindump_api_enabled: false,
         };
         let app = build_app(
             AppState::new(config, auth, memory),
@@ -459,6 +468,7 @@ mod tests {
             trusted_replica_id: Some("peer-replica".into()),
             embedding_provider: Some("bge-m3".into()),
             embedding_cache_dir: directory.path().join("models"),
+            braindump_api_enabled: false,
         };
         let cancellation = CancellationToken::new();
         let app = build_app(

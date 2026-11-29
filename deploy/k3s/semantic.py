@@ -15,6 +15,32 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def configure(values, cfg):
+    """Optional provisioning-image pin. Defaults keep the original contract (IMAGE + digest) unchanged.
+
+    A later runtime image may then reuse a cache provisioned and probed with the earlier image;
+    the live init container still verifies the same pinned contract with the runtime image.
+    """
+    image = values.get('AGENTRECALL_MODEL_IMAGE', '')
+    digest = values.get('AGENTRECALL_MODEL_IMAGE_CONFIG_DIGEST', '')
+    if not image:
+        require(not digest, 'AGENTRECALL_MODEL_IMAGE_CONFIG_DIGEST requires AGENTRECALL_MODEL_IMAGE')
+    else:
+        require(image.startswith('agentrecall:') and len(image) > len('agentrecall:') and image.split(':', 1)[1].lower() != 'latest'
+                and all(c.isalnum() or c in '_.-' for c in image.split(':', 1)[1]), 'AGENTRECALL_MODEL_IMAGE must be a unique agentrecall:tag')
+        require(not digest or (digest.startswith('sha256:') and len(digest) == 71 and all(c in '0123456789abcdef' for c in digest[7:])),
+                'Invalid AGENTRECALL_MODEL_IMAGE_CONFIG_DIGEST')
+    cfg.update(MODEL_IMAGE=image, MODEL_IMAGE_CONFIG_DIGEST=digest)
+
+
+def model_image(cfg):
+    return cfg.get('MODEL_IMAGE') or cfg['IMAGE']
+
+
+def model_digest(cfg):
+    return cfg['MODEL_IMAGE_CONFIG_DIGEST'] if cfg.get('MODEL_IMAGE') else cfg['IMAGE_CONFIG_DIGEST']
+
+
 # MiniMax-M3/thinking draft, reviewed by Manus. Never selects the application.
 def model_network_policy():
     return {
@@ -45,7 +71,7 @@ def prepare(root, cfg):
         digest = data.get('sha256', data.get('git_blob_sha1', ''))
         require(len(digest) == (64 if 'sha256' in data else 40) and all(c in '0123456789abcdef' for c in digest)
                 and isinstance(data['size'], int) and 0 < data['size'] <= 600000000, 'Invalid model asset pin')
-    material = json.dumps(lock, sort_keys=True).encode() + helper.encode() + cfg['IMAGE'].encode() + cfg['IMAGE_CONFIG_DIGEST'].encode()
+    material = json.dumps(lock, sort_keys=True).encode() + helper.encode() + model_image(cfg).encode() + model_digest(cfg).encode()
     contract = hashlib.sha256(material).hexdigest()
     env = {'MODEL_CONTRACT': contract, 'MODEL_REVISION': lock['revision'], 'MODEL_CACHE_REPOSITORY': lock['cache_repository']}
     for file, prefix in [('model_quantized.onnx', 'ONNX'), ('tokenizer.json', 'TOKENIZER'), ('config.json', 'CONFIG'),
@@ -76,8 +102,8 @@ def volumes(cfg, readonly):
             {'name': 'tmp', 'emptyDir': {'sizeLimit': '64Mi'}}]
 
 
-def container(cfg, mode, readonly=False):
-    return {'name': 'model', 'image': cfg['IMAGE'], 'imagePullPolicy': 'Never',
+def container(cfg, mode, readonly=False, image=None):
+    return {'name': 'model', 'image': image or model_image(cfg), 'imagePullPolicy': 'Never',
             'command': ['/bin/bash', '/scripts/model-cache.sh', mode],
             'env': [{'name': k, 'value': v} for k, v in cfg['MODEL_ENV'].items()] + [{'name': 'HOME', 'value': '/home/agentrecall'}],
             'securityContext': security(), 'volumeMounts': mounts(readonly),
@@ -120,7 +146,7 @@ def resources(cfg):
 
 
 def render_workload(workload, cfg):
-    init = container(cfg, '--verify-only', True)
+    init = container(cfg, '--verify-only', True, cfg['IMAGE'])
     init['name'] = 'verify-model-cache'
     init['volumeMounts'] = [m for m in init['volumeMounts'] if m['name'] != 'tmp']
     workload = workload.replace('      containers:\n', '      initContainers: ' + json.dumps([init]) + '\n      containers:\n', 1)

@@ -71,7 +71,7 @@ def load_env(path):
     return result
 
 
-def configuration(values, profile=None):
+def configuration(values, profile=None, with_braindump=False):
     cfg = {'PROFILE': profile if profile is not None else values.get('AGENTRECALL_PROFILE', 'lexical')}
     require(cfg['PROFILE'] in ('lexical', 'semantic'), 'AGENTRECALL_PROFILE must be lexical or semantic')
     defaults = {'NAMESPACES': 'shared', 'SCOPES': 'memory:read,memory:write,memory:delete',
@@ -121,6 +121,8 @@ def configuration(values, profile=None):
                                  'owner_id': cue_owner, 'client_id': cue_client, 'scopes': sorted(SCOPES),
                                  'allowed_namespaces': sorted(set(cue_namespaces)), 'active': True}
     semantic_call(replication_module(), 'configure', values, cfg)
+    semantic_call(helper_module('semantic'), 'configure', values, cfg)
+    semantic_call(helper_module('braindump'), 'configure', values, cfg, with_braindump)
     for key, value in values.items():
         if value and (key.startswith('AGENTRECALL_EMBEDDING_')
                       or key in ('AGENTRECALL_CURSOR_HMAC_PREVIOUS_SECRET', 'AGENTRECALL_CURSOR_HMAC_PREVIOUS_UNTIL')):
@@ -128,11 +130,15 @@ def configuration(values, profile=None):
     return cfg
 
 
-def secret_manifest(cfg):
+def base_credential_records(cfg):
     record = {'token_hash': hashlib.sha256(cfg['MCP_TOKEN'].encode()).hexdigest(),
               'owner_id': cfg['OWNER_ID'], 'client_id': cfg['CLIENT_ID'], 'scopes': cfg['SCOPES'],
               'allowed_namespaces': cfg['NAMESPACES'], 'active': True}
-    records = [record] + ([cfg['CUE_CREDENTIAL']] if cfg.get('CUE_CREDENTIAL') else [])
+    return [record] + ([cfg['CUE_CREDENTIAL']] if cfg.get('CUE_CREDENTIAL') else [])
+
+
+def secret_manifest(cfg):
+    records = base_credential_records(cfg) + ([cfg['BRAINDUMP_CREDENTIAL']] if cfg.get('BRAINDUMP_CREDENTIAL') else [])
     return {'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
             'metadata': {'name': 'agentrecall-runtime', 'namespace': NS, 'labels': {'app': NS}},
             'data': {'tokens.json': base64.b64encode(json.dumps(records, separators=(',', ':')).encode()).decode(),
@@ -152,12 +158,20 @@ def normalized_credentials(secret):
         raise DeployError('Existing Kubernetes credential data is invalid') from None
 
 
-def replication_module():
+def helper_module(name):
     root = Path(sys.argv[1]) if __name__ == '__main__' else Path(configuration.__code__.co_filename).resolve().parent
-    spec = importlib.util.spec_from_file_location('agentrecall_replication_config', root / 'deploy/k3s/replication.py')
+    spec = importlib.util.spec_from_file_location('agentrecall_' + name + '_config', root / 'deploy/k3s' / (name + '.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def replication_module():
+    return helper_module('replication')
+
+
+def braindump_module():
+    return helper_module('braindump')
 
 
 def semantic_module(root):
@@ -192,6 +206,11 @@ def render_manifests(root, cfg):
         path = '          - path: /mcp\n            pathType: Exact\n            backend:\n              service:\n                name: agentrecall\n                port:\n                  number: 8789\n'
         require(ingress.count(path) == 1, 'Unexpected ingress path layout')
         ingress = ingress.replace(path, path + path.replace('/mcp', '/_internal/replication/exchange'))
+    if cfg.get('BRAINDUMP_ENABLED'):
+        companion = braindump_module()
+        workload = semantic_call(companion, 'render_native_workload', workload, cfg)
+        ingress = semantic_call(companion, 'render_ingress', ingress, cfg)
+        cfg['BRAINDUMP_MANIFEST'] = semantic_call(companion, 'render_companion_manifest', root, cfg)
     if cfg['PROFILE'] == 'semantic':
         module = semantic_module(root)
         semantic_call(module, 'prepare', root, cfg)
@@ -238,6 +257,9 @@ def collect_state(remote, cfg):
                        ('certificate', 'agentrecall-tls'), ('service', NS), ('ingress', NS)):
         state[kind] = remote.get(kind, name) if namespace else None
     state['replication_secret'] = remote.get('secret', 'agentrecall-replication') if namespace else None
+    for kind, name, key in (('deployment', 'braindump', 'braindump_deployment'), ('service', 'braindump', 'braindump_service'),
+                            ('networkpolicy', 'braindump', 'braindump_policy'), ('secret', 'braindump-runtime', 'braindump_secret')):
+        state[key] = remote.get(kind, name) if namespace else None
     return state
 
 
@@ -250,6 +272,8 @@ def validate_existing(state, cfg):
     require(len(nodes) == 1 and is_ready(nodes[0]) and nodes[0]['status']['nodeInfo']['architecture'] == 'amd64'
             and nodes[0]['status']['nodeInfo']['operatingSystem'] == 'linux', 'Require one Ready Linux AMD64 k3s node')
     require(is_ready(state['issuer']), 'The configured existing ClusterIssuer must be Ready')
+    companion = braindump_module()
+    semantic_call(companion, 'validate_existing', state, cfg)
     namespace, deployment, pvc, secret = (state[k] for k in ('namespace', 'deployment', 'pvc', 'secret'))
     for obj in (namespace, deployment, pvc, secret, state.get('service')):
         if obj:
@@ -260,12 +284,15 @@ def validate_existing(state, cfg):
     if ingress:
         spec = ingress.get('spec', {})
         paths = [p for r in spec.get('rules', []) for p in r.get('http', {}).get('paths', [])]
-        permitted_paths = {'/mcp', '/_internal/replication/exchange'} if cfg['REPLICATION_ENABLED'] else {'/mcp'}
+        permitted_paths = expected_public_paths(cfg)
         actual_paths = {p.get('path') for p in paths}
         annotations = ingress.get('metadata', {}).get('annotations', {})
+        def routed(p):
+            kind, service, port = companion.permitted_backend(p.get('path'))
+            return p.get('pathType') == kind and p.get('backend', {}).get('service', {}) == {'name': service, 'port': {'number': port}}
         require(spec.get('ingressClassName') == 'traefik' and len(paths) == len(actual_paths)
                 and '/mcp' in actual_paths and actual_paths <= permitted_paths
-                and all(p.get('pathType') == 'Exact' and p.get('backend', {}).get('service', {}) == {'name': NS, 'port': {'number': 8789}} for p in paths)
+                and all(routed(p) for p in paths)
                 and annotations.get('traefik.ingress.kubernetes.io/router.entrypoints') == 'websecure'
                 and annotations.get('traefik.ingress.kubernetes.io/router.tls') == 'true'
                 and len(spec.get('rules', [])) == 1 and spec['rules'][0].get('host') == cfg['DOMAIN']
@@ -299,11 +326,20 @@ def validate_existing(state, cfg):
             require(model_volume.get('claimName') == 'agentrecall-models' and model_volume.get('readOnly') is True
                     and model_mount.get('mountPath') == '/models' and model_mount.get('readOnly') is True, 'Semantic model cache must be the dedicated read-only PVC')
     if secret:
-        actual, actual_key = normalized_credentials(secret)
-        expected, expected_key = normalized_credentials(secret_manifest(cfg))
-        require(hmac.compare_digest(actual.encode(), expected.encode()) and hmac.compare_digest(actual_key, expected_key),
+        try:
+            records = json.loads(base64.b64decode(secret['data']['tokens.json'], validate=True))
+            actual_key = base64.b64decode(secret['data']['cursor-key'], validate=True)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise DeployError('Existing Kubernetes credential data is invalid') from None
+        require(hmac.compare_digest(actual_key, cfg['CURSOR_HMAC_SECRET'].encode()),
                 'Existing credentials differ from .env; refusing implicit rotation or client removal')
+        state['credential_action'] = semantic_call(companion, 'classify_credentials', records, base_credential_records(cfg), cfg)
     semantic_call(replication_module(), 'validate_secret', state.get('replication_secret'), cfg)
+
+
+def expected_public_paths(cfg):
+    paths = {'/mcp'} | ({'/_internal/replication/exchange'} if cfg['REPLICATION_ENABLED'] else set())
+    return paths | ({'/braindump', '/braindump/'} if cfg.get('BRAINDUMP_ENABLED') else set())
 
 
 def validate_dns(cfg):
@@ -352,6 +388,65 @@ def build_image(root, cfg):
                 shutil.copy2(source, destination)
         print('Explicit AMD64 build from isolated source allowlist; this may be slow on ARM64.')
         local_run(['docker', 'buildx', 'build', '--platform', 'linux/amd64', '--load', '-t', cfg['IMAGE'], '-f', str(context / 'Dockerfile'), str(context)], timeout=7200)
+
+
+def local_image_present(cfg):
+    return bool(local_run(['docker', 'image', 'ls', '--quiet', cfg['IMAGE']]).strip())
+
+
+def build_companion(root, cfg):
+    """Build the companion image from an isolated allowlisted context (cfg is the companion image view)."""
+    require(not local_image_present(cfg), 'Build requires a new local companion tag; existing tags are preserved')
+    with tempfile.TemporaryDirectory(prefix='braindump-build-') as directory:
+        context = Path(directory) / 'context'
+        context.mkdir()
+        manifest = semantic_call(braindump_module(), 'stage_companion_context', root, context)
+        require({'Dockerfile', 'Cargo.lock', 'Cargo.toml'} <= set(manifest), 'Companion build context is incomplete')
+        print('Explicit AMD64 companion build from isolated source allowlist (' + str(len(manifest)) + ' files).')
+        local_run(['docker', 'buildx', 'build', '--platform', 'linux/amd64', '--load', '-t', cfg['IMAGE'], '-f', str(context / 'Dockerfile'), str(context)], timeout=7200)
+
+
+def stage_image(root, remote, cfg, builder):
+    """Image-only staging: build locally if the tag is absent everywhere, then import if absent remotely."""
+    if image_id(remote, cfg) is not None:
+        print('Image already imported: ' + cfg['IMAGE'])
+        return
+    if not local_image_present(cfg):
+        builder(root, cfg)
+    import_image(remote, cfg)
+    print('Imported image: ' + cfg['IMAGE'])
+
+
+def stage_semantic_smoke(remote, cfg):
+    """New runtime image + existing pinned cache: denied-egress read-only offline probe, no live changes."""
+    module = semantic_module(Path(cfg['MODEL_ROOT']))
+    if semantic_call(module, 'model_image', cfg) == cfg['IMAGE']:
+        print('Runtime image equals the provisioning image; existing offline probe covers it.')
+        return
+    semantic_call(module, 'require_provisioned', remote, cfg)
+    job = semantic_call(braindump_module(), 'new_image_smoke_job', module, cfg)
+    existing = remote.get('job', job['metadata']['name'])
+    if existing is not None:
+        semantic_call(module, 'validate_resource', job, existing)
+        require(module.complete(existing), 'Existing new-image smoke Job is incomplete/failed; inspect it before an explicit recovery')
+        print('New-image denied-egress smoke already passed: ' + job['metadata']['name'])
+        return
+    semantic_call(module, 'headroom', remote)
+    manifest = json.dumps(job)
+    remote.run('kubectl -n agentrecall create --dry-run=server -f -', manifest)
+    remote.run('kubectl -n agentrecall create -f -', manifest)
+    semantic_call(module, 'wait_job', remote, job['metadata']['name'], 1230)
+    print('New-image denied-egress offline inference smoke passed: ' + job['metadata']['name'])
+
+
+def require_semantic_smoke(remote, cfg):
+    module = semantic_module(Path(cfg['MODEL_ROOT']))
+    if semantic_call(module, 'model_image', cfg) == cfg['IMAGE']:
+        return
+    model_cfg = dict(cfg, IMAGE=cfg['MODEL_IMAGE'], IMAGE_CONFIG_DIGEST=cfg['MODEL_IMAGE_CONFIG_DIGEST'])
+    require(image_id(remote, model_cfg) is not None, 'The provisioning image must stay imported for cache checks')
+    job = semantic_call(braindump_module(), 'new_image_smoke_job', module, cfg)
+    require(module.complete(remote.get('job', job['metadata']['name'])), 'New runtime image needs a passed --stage-images smoke first')
 
 
 def import_image(remote, cfg):
@@ -408,7 +503,7 @@ def verify_live(remote, cfg):
     receiver = [e for e in container.get('env', []) if e['name'].startswith(('AGENTRECALL_REPLICATION_', 'AGENTRECALL_PEER_')) or e['name'] == 'AGENTRECALL_TRUSTED_REPLICA_ID']
     require(receiver == semantic_call(replication_module(), 'receiver_env', cfg), 'Live receiver configuration does not match .env')
     paths = {p['path'] for r in state['ingress']['spec']['rules'] for p in r['http']['paths']}
-    require(paths == ({'/mcp', '/_internal/replication/exchange'} if cfg['REPLICATION_ENABLED'] else {'/mcp'}), 'Live ingress does not match receiver configuration')
+    require(paths == expected_public_paths(cfg), 'Live ingress does not match receiver/BrainDump configuration')
     if cfg['PROFILE'] == 'semantic':
         semantic_call(semantic_module(Path(cfg['MODEL_ROOT'])), 'require_provisioned', remote, cfg)
     private_readiness(remote, state, cfg)
@@ -422,7 +517,7 @@ def verify_live(remote, cfg):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
     opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), NoRedirect())
-    def request(url, payload=None, token=None):
+    def request(url, payload=None, token=None, capture=None):
         headers = {'Accept': 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-03-26'}
         if token:
             headers['Authorization'] = 'Bearer ' + token
@@ -431,6 +526,8 @@ def verify_live(remote, cfg):
         req = urllib.request.Request(url, headers=headers, data=json.dumps(payload).encode() if payload is not None else None)
         try:
             with opener.open(req, timeout=20) as response:
+                if capture is not None:
+                    capture.update({k.lower(): v for k, v in response.headers.items()})
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
             try:
@@ -462,7 +559,38 @@ def verify_live(remote, cfg):
         require(request(base + exchange + '/extra', probe)[0] == 404, 'Replication ingress must be exact-path only')
     else:
         require(request(base + exchange)[0] == 404, 'Unconfigured replication must not be routed')
+    verify_braindump(remote, state, cfg, base, request)
     print('Verified ' + cfg['PROFILE'] + ' profile, Ready replica/PVC, matching credentials/image and authenticated HTTPS-only MCP: ' + base + '/mcp')
+
+
+def verify_braindump(remote, state, cfg, base, request):
+    companion = braindump_module()
+    for path in ('/_internal/braindump/namespaces', '/_internal/braindump/catalog', '/healthz'):
+        require(request(base + path)[0] == 404, 'Private BrainDump/native paths must not be public')
+    if not cfg.get('BRAINDUMP_ENABLED'):
+        require(request(base + '/braindump/')[0] == 404, 'Disabled BrainDump must not be routed')
+        return
+    deployment = state.get('braindump_deployment')
+    status = (deployment or {}).get('status', {})
+    require(deployment is not None and status.get('readyReplicas') == 1 and status.get('availableReplicas') == 1
+            and status.get('updatedReplicas') == 1 and status.get('observedGeneration', 0) >= deployment['metadata'].get('generation', 1),
+            'BrainDump must have one Ready current-generation replica')
+    ccfg = companion.companion_cfg(cfg)
+    require(deployment['spec']['template']['spec']['containers'][0]['image'] == ccfg['IMAGE'] and image_id(remote, ccfg) is not None,
+            'BrainDump image does not match .env')
+    require(companion.native_api_enabled(state.get('deployment')), 'Native private BrainDump API is not enabled')
+    require(state.get('credential_action') == 'unchanged', 'BrainDump operator credential is not provisioned')
+    headers = {}
+    status_code, body = request(base + '/braindump/', capture=headers)
+    csp = headers.get('content-security-policy', '')
+    require(status_code == 200 and b'BrainDump' in body and "default-src 'none'" in csp and "frame-ancestors 'none'" in csp
+            and 'no-store' in headers.get('cache-control', ''),
+            'BrainDump UI must be served with self-only CSP and no-store')
+    require(request(base + '/braindump')[0] in (301, 308), 'Exact /braindump must redirect to /braindump/')
+    require(request(base + '/braindump/api/namespaces')[0] in (401, 403), 'Unauthenticated BrainDump API must be rejected')
+    require(request(base + '/braindump/api/catalog', {'namespace': 'shared'})[0] in (401, 403), 'Unauthenticated BrainDump writes must be rejected')
+    require(request('http://' + cfg['DOMAIN'] + '/braindump/')[0] == 404, 'Plain HTTP BrainDump must not be routed')
+    print('Verified BrainDump companion: ' + base + '/braindump/')
 
 
 def main(root, argv):
@@ -472,20 +600,31 @@ def main(root, argv):
     parser.add_argument('--check', action='store_true', help='Read-only live checks; no rollout or memory writes')
     parser.add_argument('--profile', choices=('lexical', 'semantic'), help='Explicit profile; overrides AGENTRECALL_PROFILE (default lexical)')
     parser.add_argument('--provision-model', action='store_true', help='Semantic only: isolated finite model/cache jobs; do not roll the live service')
+    parser.add_argument('--with-braindump', action='store_true', help='Include the BrainDump companion (or set AGENTRECALL_WITH_BRAINDUMP=true)')
+    parser.add_argument('--stage-images', action='store_true', help='Image-only: build/import absent native/companion tags and smoke-test; no workload, credential or DB changes')
     images = parser.add_mutually_exclusive_group()
     images.add_argument('--import-image', action='store_true', help='Explicitly import a local prebuilt AMD64 image if absent')
     images.add_argument('--build', action='store_true', help='Explicitly build/import a NEW tag using isolated source inputs')
     args = parser.parse_args(argv)
     require(not (args.check and (args.build or args.import_image or args.dry_run or args.provision_model)), '--check cannot be combined with deployment/image/provisioning flags')
     require(not (args.provision_model and (args.build or args.import_image)), '--provision-model cannot build/import an image')
-    cfg = configuration(load_env(args.env_file), args.profile)
+    require(not (args.stage_images and (args.check or args.build or args.import_image or args.provision_model)),
+            '--stage-images is image-only and cannot be combined with --check/--build/--import-image/--provision-model')
+    cfg = configuration(load_env(args.env_file), args.profile, args.with_braindump)
     require(not args.provision_model or cfg['PROFILE'] == 'semantic', '--provision-model requires the explicit semantic profile')
     require(not (cfg['PROFILE'] == 'semantic' and (args.build or args.import_image)), 'Semantic profile reuses the tested imported image; build/import in lexical mode before provisioning that artifact')
     workload, ingress = render_manifests(root, cfg)
+    companion = braindump_module()
     if args.dry_run:
         print('Offline plan: isolated namespace agentrecall; one writer; existing PVC/credentials preserved.')
         print('Selected profile: ' + cfg['PROFILE'] + '; application egress remains denied.')
         print('Replication: ' + ('receiver-only HTTPS pairing; dedicated Secret; whole-replica trust' if cfg['REPLICATION_ENABLED'] else 'disabled'))
+        print('BrainDump: ' + ('companion at /braindump/; additive operator credential; companion egress only to native TCP 8789 and DNS'
+                               if cfg['BRAINDUMP_ENABLED'] else 'disabled (an existing deployment is never removed implicitly)'))
+        if args.stage_images:
+            print('Image action: image-only staging (build/import absent tags' + (' + new-image denied-egress smoke' if cfg['PROFILE'] == 'semantic' else '') + '); no workload/credential/DB changes.')
+            print('Secrets: loaded privately; values and hashes not displayed. No network/build/writes performed.')
+            return
         print('Image action: ' + ('explicit build + import of a new tag' if args.build else 'explicit import if absent' if args.import_image else 'reuse already imported image'))
         print('Would validate node/DNS/issuer/ownership/identity before any remote changes.')
         if args.provision_model:
@@ -503,6 +642,15 @@ def main(root, argv):
     if args.check:
         verify_live(remote, cfg)
         return
+    if args.stage_images:
+        require(state['namespace'] is not None and state['deployment'] is not None, 'Staging requires the existing isolated AgentRecall deployment')
+        stage_image(root, remote, cfg, build_image)
+        if cfg['BRAINDUMP_ENABLED']:
+            stage_image(root, remote, companion.companion_cfg(cfg), build_companion)
+        if cfg['PROFILE'] == 'semantic':
+            stage_semantic_smoke(remote, cfg)
+        print('Images staged only; live workload, credentials, ingress and database were not changed.')
+        return
     existing_image = image_id(remote, cfg)
     if args.provision_model:
         require(state['namespace'] is not None and state['deployment'] is not None, 'Provisioning requires the existing isolated AgentRecall deployment; deploy lexical first')
@@ -514,6 +662,7 @@ def main(root, argv):
         module = semantic_module(root)
         semantic_call(module, 'headroom', remote)
         semantic_call(module, 'verify_cache_before_rollout', remote, cfg)
+        require_semantic_smoke(remote, cfg)
     if args.build:
         require(existing_image is None, '--build requires a NEW remote image tag; existing tags are never overwritten')
         build_image(root, cfg)
@@ -522,23 +671,54 @@ def main(root, argv):
         import_image(remote, cfg)
     else:
         require(existing_image is not None, 'Image not imported; use --import-image or explicit --build with a new tag')
+    manifests = (workload, ingress)
+    if cfg['BRAINDUMP_ENABLED']:
+        require(image_id(remote, companion.companion_cfg(cfg)) is not None, 'BrainDump image not imported; run --stage-images first')
+        manifests = (workload, cfg['BRAINDUMP_MANIFEST'], ingress)
     if not state['namespace']:
         namespace = {'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': NS, 'labels': {'app': NS}}}
         remote.run('kubectl create -f -', json.dumps(namespace))
     if not state['secret']:
         remote.run('kubectl -n agentrecall create -f -', json.dumps(secret_manifest(cfg)))
     print('Credentials preserved; applying reviewed AgentRecall-only manifests.')
-    for manifest in (workload, ingress):
+    for manifest in manifests:
         remote.run('kubectl -n agentrecall apply --dry-run=server -f -', manifest)
     if cfg['REPLICATION_ENABLED'] and not state.get('replication_secret'):
         remote.run('kubectl -n agentrecall create -f -', json.dumps(semantic_call(replication_module(), 'secret_manifest', cfg)))
-    for manifest in (workload, ingress):
+    restart_native = False
+    if cfg['BRAINDUMP_ENABLED']:
+        restart_native = add_braindump_credentials(remote, state, cfg)
+    for manifest in manifests:
         remote.run('kubectl -n agentrecall apply -f -', manifest)
+    if restart_native:
+        remote.run('kubectl -n agentrecall rollout restart deployment/agentrecall')
     rollout_seconds = 720 if cfg['PROFILE'] == 'semantic' else 180
     remote.run('kubectl -n agentrecall rollout status deployment/agentrecall --timeout=' + str(rollout_seconds) + 's', timeout=rollout_seconds + 30)
+    if cfg['BRAINDUMP_ENABLED']:
+        remote.run('kubectl -n agentrecall rollout status deployment/braindump --timeout=120s', timeout=150)
     remote.run('kubectl -n agentrecall wait --for=create certificate/agentrecall-tls --timeout=60s', timeout=90)
     remote.run('kubectl -n agentrecall wait --for=condition=Ready certificate/agentrecall-tls --timeout=240s', timeout=270)
     verify_live(remote, cfg)
+
+
+def add_braindump_credentials(remote, state, cfg):
+    """Additive only: merge the operator record into tokens.json and create the companion Secret if absent.
+
+    Returns True when the native pod must restart to load a token added without a pod-template change.
+    """
+    companion = braindump_module()
+    restart = False
+    if state['secret'] and state.get('credential_action') == 'add':
+        patch = json.dumps(semantic_call(companion, 'credential_patch', state['secret'], cfg))
+        command = 'kubectl -n agentrecall patch secret agentrecall-runtime --type=merge --patch-file=/dev/stdin'
+        remote.run(command + ' --dry-run=server', patch)
+        remote.run(command, patch)
+        semantic_call(companion, 'validate_patched_secret', state['secret'], remote.get('secret', 'agentrecall-runtime'), cfg)
+        restart = companion.native_api_enabled(state.get('deployment'))
+        print('Added the BrainDump operator credential; prior records, cursor key and Secret UID preserved.')
+    if not state.get('braindump_secret'):
+        remote.run('kubectl -n agentrecall create -f -', json.dumps(companion.companion_secret_manifest(cfg)))
+    return restart
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@
 
 mod auth;
 mod backup;
+mod braindump_api;
 mod config;
 mod domain;
 mod embedding;

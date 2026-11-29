@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>BrainDump</title>
+  <link rel="stylesheet" href="/braindump/static/css/app.css">
+  <script type="module" src="/braindump/static/js/app.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#editor-pane">Skip to memory editor</a>
+  <div id="login-view" class="login-shell">
+    <main class="login-card" aria-labelledby="login-title">
+      <p class="eyebrow">Private memory workspace</p>
+      <h1 id="login-title">BrainDump</h1>
+      <p>Sign in with the operator secret to open your memories.</p>
+      <form id="login-form" autocomplete="on">
+        <label for="login-secret-input">Operator login secret</label>
+        <input id="login-secret-input" name="secret" type="password" autocomplete="current-password" required>
+        <button class="button button-primary" type="submit">Sign in</button>
+        <p id="login-error" class="alert" role="alert" hidden></p>
+      </form>
+    </main>
+  </div>
+
+  <div id="workspace-view" class="workspace" hidden>
+    <header class="topbar">
+      <div class="brand-lockup">
+        <svg class="brand-icon" aria-hidden="true"><use href="/braindump/static/icons.svg#icon-sparkles"></use></svg>
+        <span class="brand-name">BrainDump</span>
+      </div>
+      <div class="topbar-context">
+        <span class="muted-label">Namespace</span>
+        <span id="active-namespace-badge" class="namespace-badge" aria-live="polite">Choose a namespace</span>
+      </div>
+      <div class="topbar-actions">
+        <span id="session-status" class="session-status" role="status" aria-live="polite">Signed in</span>
+        <a class="text-link" href="/braindump/static/LICENSES.md">Licenses</a>
+        <button id="logout-button" class="button button-quiet" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div class="workspace-grid">
+      <aside id="sidebar-pane" class="pane sidebar-pane" aria-label="Namespaces and filters">
+        <section aria-labelledby="namespaces-heading">
+          <div class="section-heading">
+            <h2 id="namespaces-heading">Namespaces</h2>
+            <span id="namespace-count" class="count-label" aria-live="polite">0</span>
+          </div>
+          <ul id="namespace-list" class="namespace-list" aria-label="Authorized namespaces">
+            <li class="empty-hint">Namespaces appear after sign-in.</li>
+          </ul>
+          <template id="namespace-item-template">
+            <li><button class="namespace-button" type="button"><span data-namespace-name></span><span class="namespace-counts"><span data-active-count aria-label="Active memories"></span><span class="conflict-count" data-conflict-count aria-label="Unresolved conflicts"></span></span></button></li>
+          </template>
+        </section>
+        <section class="filter-section" aria-labelledby="kind-filter-heading">
+          <h2 id="kind-filter-heading">Memory kind</h2>
+          <fieldset id="filter-kinds" class="filter-options">
+            <legend class="visually-hidden">Filter by memory kind</legend>
+            <label><input type="checkbox" value="fact"> Fact</label>
+            <label><input type="checkbox" value="preference"> Preference</label>
+            <label><input type="checkbox" value="goal"> Goal</label>
+            <label><input type="checkbox" value="project"> Project</label>
+            <label><input type="checkbox" value="procedure"> Procedure</label>
+            <label><input type="checkbox" value="event"> Event</label>
+            <label><input type="checkbox" value="other"> Other</label>
+          </fieldset>
+        </section>
+        <section class="filter-section" aria-labelledby="tag-filter-heading">
+          <h2 id="tag-filter-heading">Tags</h2>
+          <label for="filter-tags-input">Filter tags</label>
+          <div class="inline-field">
+            <input id="filter-tags-input" type="text" autocomplete="off">
+            <button id="add-filter-tag-button" class="icon-button" type="button" aria-label="Add tag filter">
+              <svg aria-hidden="true"><use href="/braindump/static/icons.svg#icon-plus"></use></svg>
+            </button>
+          </div>
+          <ul id="active-tag-filters" class="chip-list" aria-label="Active tag filters" aria-live="polite"></ul>
+          <button id="clear-filters-button" class="text-button" type="button">Clear filters</button>
+        </section>
+      </aside>
+
+      <section id="list-pane" class="pane list-pane" aria-label="Memory catalog and search">
+        <header class="list-header">
+          <div>
+            <p class="eyebrow">Browse and find</p>
+            <h1>Memories</h1>
+          </div>
+          <button id="new-memory-button" class="button button-primary" type="button">
+            <svg aria-hidden="true"><use href="/braindump/static/icons.svg#icon-plus"></use></svg>
+            New memory
+          </button>
+        </header>
+        <form id="search-form" class="search-form">
+          <label for="search-query-input">Search memories</label>
+          <div class="search-input-row">
+            <input id="search-query-input" type="search" autocomplete="off">
+            <button class="icon-button" type="submit" aria-label="Search memories">
+              <svg aria-hidden="true"><use href="/braindump/static/icons.svg#icon-search"></use></svg>
+            </button>
+          </div>
+          <div class="mode-row">
+            <label for="search-mode-select">Search mode</label>
+            <select id="search-mode-select">
+              <option value="hybrid">Hybrid</option>
+              <option value="lexical">Lexical</option>
+              <option value="semantic">Semantic</option>
+            </select>
+            <button id="clear-search-button" class="text-button" type="reset">Clear search</button>
+          </div>
+        </form>
+        <div id="search-feedback-banner" class="feedback-banner" aria-live="polite" role="status">
+          Browse mode: catalog. Search mode feedback will appear here.
+        </div>
+        <ul id="memory-list" class="memory-list" role="listbox" aria-label="Memories" aria-live="polite">
+          <li class="empty-hint" role="option" aria-selected="false">Choose a namespace to browse its memories.</li>
+        </ul>
+        <template id="memory-item-template">
+          <li role="option" aria-selected="false"><button class="memory-item-button" type="button"><span data-memory-title></span><span data-memory-preview></span><span data-memory-meta></span></button></li>
+        </template>
+        <footer class="pagination-footer" aria-label="Memory list pagination">
+          <span id="total-count-label" class="muted-label" aria-live="polite">0 memories</span>
+          <div class="pagination-actions">
+            <button id="pagination-prev" class="icon-button" type="button" aria-label="Previous page" disabled>
+              <svg aria-hidden="true"><use href="/braindump/static/icons.svg#icon-chevron-left"></use></svg>
+            </button>
+            <button id="pagination-next" class="icon-button" type="button" aria-label="Next page" disabled>
+              <svg aria-hidden="true"><use href="/braindump/static/icons.svg#icon-chevron-right"></use></svg>
+            </button>
+          </div>
+        </footer>
+      </section>
+
+      <main id="editor-pane" class="pane editor-pane" aria-label="Memory detail editor" tabindex="-1">
+        <div id="editor-empty-state" class="editor-empty-state">
+          <svg class="empty-icon" aria-hidden="true"><use href="/braindump/static/icons.svg#icon-folder"></use></svg>
+          <h2>Select a memory</h2>
+          <p>Choose an item from the list to inspect or edit it.</p>
+        </div>
+        <form id="editor-form" hidden>
+          <header class="editor-header">
+            <div>
+              <p class="eyebrow">Selected memory</p>
+              <h2>Edit details</h2>
+            </div>
+            <span id="editor-kind-badge" class="kind-badge">Fact</span>
+          </header>
+          <div id="editor-status-banner" class="alert" role="alert" aria-live="assertive" hidden></div>
+          <div class="field-group">
+            <label for="editor-title-input">Title</label>
+            <input id="editor-title-input" type="text" maxlength="240">
+            <label class="inline-check" for="editor-title-clear">
+              <input id="editor-title-clear" type="checkbox"> Clear title
+            </label>
+          </div>
+          <div class="field-group">
+            <label for="editor-content-input">Content</label>
+            <textarea id="editor-content-input" rows="10" required></textarea>
+          </div>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="editor-kind-select">Kind</label>
+              <select id="editor-kind-select">
+                <option value="fact">Fact</option><option value="preference">Preference</option>
+                <option value="goal">Goal</option><option value="project">Project</option>
+                <option value="procedure">Procedure</option><option value="event">Event</option>
+                <option value="other">Other</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="editor-confidence-input">Confidence</label>
+              <input id="editor-confidence-input" type="number" min="0" max="1" step="0.01">
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="editor-tag-input">Tags</label>
+            <ul id="editor-tags-chips" class="chip-list" aria-label="Memory tags" aria-live="polite"></ul>
+            <div class="inline-field">
+              <input id="editor-tag-input" type="text" aria-label="Add a memory tag" autocomplete="off">
+              <button id="editor-add-tag-button" class="icon-button" type="button" aria-label="Add memory tag">
+                <svg aria-hidden="true"><use href="/braindump/static/icons.svg#icon-plus"></use></svg>
+              </button>
+              <button id="editor-clear-tags-button" class="text-button" type="button">Clear tags</button>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="editor-importance-input">Importance</label>
+              <input id="editor-importance-input" type="number" min="0" max="1" step="0.01">
+            </div>
+            <div class="field-group">
+              <label for="editor-expires-input">Expires at</label>
+              <input id="editor-expires-input" type="text" placeholder="YYYY-MM-DDTHH:MM:SSZ">
+              <label class="inline-check" for="editor-expires-clear">
+                <input id="editor-expires-clear" type="checkbox"> Clear expiry
+              </label>
+            </div>
+          </div>
+          <details id="editor-metadata" class="metadata-panel">
+            <summary>Record details</summary>
+            <dl>
+              <dt>Memory ID</dt><dd id="meta-id"></dd>
+              <dt>Namespace</dt><dd id="meta-namespace">Namespace changes use Move.</dd>
+              <dt>Revision</dt><dd id="meta-revision"></dd>
+              <dt>Provenance</dt><dd id="meta-provenance"></dd>
+              <dt>Source client</dt><dd id="meta-source-client"></dd>
+              <dt>Created at</dt><dd id="meta-created-at"></dd>
+              <dt>Updated at</dt><dd id="meta-updated-at"></dd>
+              <dt>Conflict status</dt><dd id="meta-conflict-badge">No unresolved conflict</dd>
+            </dl>
+          </details>
+          <section id="conflict-actions" class="conflict-actions" aria-label="Conflict resolution" hidden>
+            <p>A newer version exists. Your draft is preserved; nothing will be overwritten automatically.</p>
+            <button id="conflict-reload-button" class="button" type="button">Reload current version</button>
+            <button id="conflict-inspect-button" class="button" type="button">Inspect conflict</button>
+            <button id="conflict-cancel-button" class="button button-quiet" type="button">Cancel</button>
+          </section>
+          <div class="action-bar">
+            <button id="save-button" class="button button-primary" type="submit">Save</button>
+            <button id="discard-button" class="button" type="button">Discard changes</button>
+            <button id="duplicate-button" class="button" type="button">Duplicate</button>
+            <button id="copy-namespace-button" class="button" type="button">Copy to namespace…</button>
+            <button id="move-namespace-button" class="button button-warning" type="button">Move to namespace…</button>
+          </div>
+        </form>
+      </main>
+    </div>
+  </div>
+
+  <section id="dirty-draft-dialog" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="dirty-dialog-title" hidden>
+    <div class="dialog-card">
+      <h2 id="dirty-dialog-title">Unsaved changes</h2>
+      <p>Save your changes before leaving this memory?</p>
+      <div class="dialog-actions">
+        <button id="dirty-save-button" class="button button-primary" type="button">Save</button>
+        <button id="dirty-discard-button" class="button" type="button">Discard</button>
+        <button id="dirty-cancel-button" class="button button-quiet" type="button">Cancel</button>
+      </div>
+    </div>
+  </section>
+  <section id="transfer-dialog" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="transfer-dialog-title" hidden>
+    <div class="dialog-card">
+      <h2 id="transfer-dialog-title">Copy or move memory</h2>
+      <p>Source namespace: <strong id="transfer-source-namespace"></strong></p>
+      <label for="transfer-destination-select">Destination namespace</label>
+      <select id="transfer-destination-select"></select>
+      <p id="transfer-operation-explanation" aria-live="polite">Copy keeps the original. Move tombstones the source and creates a new destination UUIDv7.</p>
+      <label for="transfer-request-id">Operation request ID</label>
+      <input id="transfer-request-id" type="text" readonly>
+      <div class="dialog-actions">
+        <button id="transfer-confirm-button" class="button button-primary" type="button">Confirm transfer</button>
+        <button id="transfer-cancel-button" class="button button-quiet" type="button">Cancel</button>
+      </div>
+    </div>
+  </section>
+</body>
+</html>

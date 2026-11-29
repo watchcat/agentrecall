@@ -179,12 +179,12 @@ test("w08_search_feedback_distinguishes_catalog_lexical_semantic_hybrid_and_hone
   const fetchImpl = jsonFetch((_url, init, body) => {
     seen.push({ url: _url, body });
     if (_url.endsWith("/catalog")) return ok({ items: [], next_cursor: null, total_count: 0 });
-    if (body.search_mode === "hybrid") return ok({ results: [{ id: "lexical-result" }], search_mode: "lexical", degraded_reason: "semantic_unavailable", next_cursor: null });
-    return ok({ results: [{ id: `${body.search_mode}-result` }], search_mode: body.search_mode, degraded_reason: null, next_cursor: null });
+    if (body.mode === "hybrid") return ok({ results: [{ id: "lexical-result" }], search_mode: "lexical", degraded_reason: "semantic_unavailable", next_cursor: null });
+    return ok({ results: [{ id: `${body.mode}-result` }], search_mode: body.mode, degraded_reason: null, next_cursor: null });
   });
   await loadList(state, fetchImpl);
   assert.equal(seen[0].url, "/braindump/api/catalog");
-  assert.deepEqual(seen[0].body, { namespace: "personal", limit: 50, cursor: null, kinds: [], tags: [], include_expired: false });
+  assert.deepEqual(seen[0].body, { namespace: "personal", limit: 50, cursor: null });
   assert.equal(state.searchFeedback.label, "Catalog browse");
   setSearchQuery(state, "find me");
   setSearchMode(state, "lexical");
@@ -192,9 +192,10 @@ test("w08_search_feedback_distinguishes_catalog_lexical_semantic_hybrid_and_hone
   assert.equal(state.searchFeedback.actualMode, "lexical");
   assert.equal(state.searchFeedback.isDegraded, false);
   const lexicalRequest = seen.find((entry) => entry.url.endsWith("/search"));
-  assert.equal(lexicalRequest.body.search_mode, "lexical");
+  assert.equal(lexicalRequest.body.mode, "lexical");
   assert.equal(lexicalRequest.body.namespace, "personal");
   assert.equal(lexicalRequest.body.include_expired, false);
+  assert.deepEqual(Object.keys(lexicalRequest.body).sort(), ["cursor", "include_expired", "limit", "mode", "namespace", "query"]);
   setSearchMode(state, "semantic");
   await loadList(state, fetchImpl);
   assert.equal(state.searchFeedback.actualMode, "semantic");

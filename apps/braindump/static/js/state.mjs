@@ -380,9 +380,10 @@ export async function loadList(state, fetchImpl = globalThis.fetch) {
     namespace: state.activeNamespace,
     limit: 50,
     cursor: state.cursor,
-    kinds: [...state.filters.kinds],
-    tags: [...state.filters.tags],
-    include_expired: state.filters.includeExpired,
+    // Wire shape must match the companion and native contracts exactly (deny_unknown_fields):
+    // empty filters are omitted, the tag key is tags_any, and the catalog contract has no include_expired.
+    ...(state.filters.kinds.length ? { kinds: [...state.filters.kinds] } : {}),
+    ...(state.filters.tags.length ? { tags_any: [...state.filters.tags] } : {}),
   };
   try {
     let response;
@@ -397,7 +398,7 @@ export async function loadList(state, fetchImpl = globalThis.fetch) {
     } else {
       response = await apiRequest("/braindump/api/search", {
         method: "POST",
-        body: { ...common, query, search_mode: state.searchMode },
+        body: { ...common, include_expired: state.filters.includeExpired, query, mode: state.searchMode },
         csrfToken: state.csrfToken,
         fetchImpl,
       });

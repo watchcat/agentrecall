@@ -29,6 +29,7 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
         .route("/_internal/braindump/update", post(catalog_update))
         .route("/_internal/braindump/search", post(search))
         .route("/_internal/braindump/transfer", post(transfer))
+        .route("/_internal/braindump/replication", get(replication_log))
         .route_layer(middleware::from_fn_with_state(state, authenticate_operator))
 }
 
@@ -94,6 +95,34 @@ async fn namespaces(State(state): State<AppState>, request: Request<Body>) -> Re
     let memory = state.memory.clone();
     match run_blocking(state.braindump_admission.clone(), move || {
         memory.namespaces(&auth)
+    })
+    .await
+    {
+        Ok(output) => success_response(output),
+        Err(error) => dispatch_error_response(error),
+    }
+}
+
+async fn replication_log(State(state): State<AppState>, request: Request<Body>) -> Response {
+    let auth = match request_auth(&request) {
+        Ok(auth) => auth,
+        Err(error) => return error.into_response(),
+    };
+    if let Err(error) = require_empty_body(request.into_body()).await {
+        return error.into_response();
+    }
+    // The configured peer is shown even before the first exchange has been logged.
+    let configured_peer = state
+        .config
+        .peer_replica_id
+        .clone()
+        .or_else(|| state.config.trusted_replica_id.clone());
+    let memory = state.memory.clone();
+    match run_blocking(state.braindump_admission.clone(), move || {
+        memory.replication_log(&auth).map(|mut output| {
+            output.peer_replica_id = configured_peer;
+            output
+        })
     })
     .await
     {

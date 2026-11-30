@@ -75,6 +75,7 @@ pub fn build_app(state: AppState) -> Router {
         .route(SESSION_PATH, get(session_status))
         .route(LOGOUT_PATH, post(logout))
         .route("/braindump/api/namespaces", get(namespaces))
+        .route("/braindump/api/replication", get(replication_log))
         .route("/braindump/api/catalog", post(catalog))
         .route("/braindump/api/get", post(get_memory))
         .route("/braindump/api/update", post(update))
@@ -530,6 +531,19 @@ async fn namespaces(State(state): State<AppState>, request: Request) -> Response
         return response;
     }
     match state.upstream.namespaces().await {
+        Ok(output) => Json(output).into_response(),
+        Err(error) => map_upstream_error(error),
+    }
+}
+
+async fn replication_log(State(state): State<AppState>, request: Request) -> Response {
+    if !optional_get_origin(request.headers(), &state.config) {
+        return origin_error();
+    }
+    if let Err(response) = current_session(request.headers(), &state) {
+        return response;
+    }
+    match state.upstream.replication_log().await {
         Ok(output) => Json(output).into_response(),
         Err(error) => map_upstream_error(error),
     }
@@ -1104,6 +1118,18 @@ mod bff_tests {
             "/_internal/braindump/namespaces" => {
                 json!({"namespaces":[{"name":"personal","active_count":1,"conflict_count":0}]})
             }
+            "/_internal/braindump/replication" => json!({
+                "replica_id":"cloud-a","peer_replica_id":"local-a",
+                "last_successful_sync_at":"2026-11-30T13:32:00.000Z",
+                "sent_last_24h":5,"received_last_24h":18,"unresolved_conflicts":0,
+                "runs":[{
+                    "started_at":"2026-11-30T13:32:00.000Z",
+                    "finished_at":"2026-11-30T13:32:00.000Z",
+                    "peer_replica_id":"local-a","role":"responder","outcome":"completed",
+                    "sent_count":5,"received_count":18,"conflict_count":0,
+                    "error_kind":null,"repeat_count":1
+                }]
+            }),
             "/_internal/braindump/catalog" => {
                 json!({"items":[],"next_cursor":null,"total_count":0})
             }
@@ -1212,6 +1238,52 @@ mod bff_tests {
             .await
             .expect("collect response");
         serde_json::from_slice(&bytes).expect("decode JSON response")
+    }
+
+    #[tokio::test]
+    async fn bff_replication_log_needs_a_session_and_reads_upstream_with_the_server_bearer() {
+        let (base_url, server, requests) = start_mock().await;
+        let (state, app) = app_for(base_url);
+        let anonymous = send(
+            &app,
+            Method::GET,
+            "/braindump/api/replication",
+            None,
+            None,
+            json!({}),
+        )
+        .await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert!(requests.lock().expect("captured requests").is_empty());
+
+        let tokens = state
+            .sessions
+            .create_session(true)
+            .expect("synthetic session");
+        let response = send(
+            &app,
+            Method::GET,
+            "/braindump/api/replication",
+            Some(&cookie(&tokens.session_id)),
+            None,
+            json!({}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["peer_replica_id"], "local-a");
+        assert_eq!(body["runs"][0]["received_count"], 18);
+
+        let captured = requests.lock().expect("captured requests").clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "GET");
+        assert_eq!(captured[0].path, "/_internal/braindump/replication");
+        assert_eq!(
+            captured[0].authorization.as_deref(),
+            Some("Bearer synthetic-upstream-server-token")
+        );
+        assert!(captured[0].cookie.is_none());
+        server.abort();
     }
 
     #[tokio::test]

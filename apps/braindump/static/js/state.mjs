@@ -83,6 +83,10 @@ function draftFromMemory(memory) {
   };
 }
 
+function emptyReplication() {
+  return { open: false, loading: false, log: null, error: null, generation: 0 };
+}
+
 export function createInitialState({ idGenerator = defaultRequestId } = {}) {
   return {
     csrfToken: null,
@@ -121,6 +125,7 @@ export function createInitialState({ idGenerator = defaultRequestId } = {}) {
     transferDialog: null,
     lastSavedRevision: null,
     lastTransfer: null,
+    replication: emptyReplication(),
     statusMessage: "",
     idGenerator,
   };
@@ -353,9 +358,144 @@ export async function logout(state, fetchImpl = globalThis.fetch) {
     state.searchMode = "hybrid";
     state.pendingTransition = null;
     state.transferDialog = null;
+    state.replication = { ...emptyReplication(), generation: (state.replication?.generation ?? 0) + 1 };
     clearSelection(state);
     resetList(state);
   }
+}
+
+const count = (value) => (Number.isFinite(Number(value)) && Number(value) > 0 ? Math.floor(Number(value)) : 0);
+const text = (value) => (typeof value === "string" && value.length > 0 ? value : null);
+
+function normalizeReplicationLog(response) {
+  const runs = Array.isArray(response?.runs) ? response.runs : [];
+  return {
+    replicaId: text(response?.replica_id),
+    peerReplicaId: text(response?.peer_replica_id),
+    lastSuccessfulSyncAt: text(response?.last_successful_sync_at),
+    sentLast24h: count(response?.sent_last_24h),
+    receivedLast24h: count(response?.received_last_24h),
+    unresolvedConflicts: count(response?.unresolved_conflicts),
+    runs: runs.filter((run) => run && typeof run === "object").map((run) => ({
+      startedAt: text(run.started_at),
+      finishedAt: text(run.finished_at),
+      peerReplicaId: text(run.peer_replica_id),
+      outcome: run.outcome === "failed" ? "failed" : "completed",
+      sent: count(run.sent_count),
+      received: count(run.received_count),
+      conflicts: count(run.conflict_count),
+      errorKind: text(run.error_kind),
+      repeatCount: Math.max(1, count(run.repeat_count)),
+    })),
+  };
+}
+
+/** Read the replication log. It holds counts and replica IDs only, never memory content. */
+export async function loadReplicationLog(state, fetchImpl = globalThis.fetch) {
+  const generation = ++state.replication.generation;
+  state.replication.loading = true;
+  try {
+    const response = await apiRequest("/braindump/api/replication", { fetchImpl });
+    if (generation !== state.replication.generation) return { ok: false, stale: true };
+    state.replication.log = normalizeReplicationLog(response);
+    state.replication.error = null;
+    state.replication.loading = false;
+    return { ok: true, stale: false };
+  } catch (error) {
+    if (generation !== state.replication.generation) return { ok: false, stale: true, error };
+    state.replication.error = error;
+    state.replication.loading = false;
+    return { ok: false, stale: false, error };
+  }
+}
+
+export function formatRelativeTime(iso, now = Date.now()) {
+  const at = Date.parse(iso ?? "");
+  if (!Number.isFinite(at)) return null;
+  const seconds = Math.max(0, Math.round((now - at) / 1000));
+  if (seconds < 45) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  return `${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
+const REPLICATION_FAILURES = {
+  peer_unreachable: "the other replica could not be reached",
+  peer_timeout: "the other replica did not answer in time",
+  peer_rejected: "the other replica refused the exchange",
+  peer_invalid_response: "the other replica sent an unreadable answer",
+  local_rejected: "this replica could not apply the answer",
+};
+/** The worker exchanges every few seconds, so a longer silence means replication has stopped. */
+const REPLICATION_STALE_MS = 5 * 60 * 1000;
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** Pure view model for the replication button and log window. Times stay ISO for the renderer. */
+export function describeReplication(replication, now = Date.now()) {
+  const log = replication?.log ?? null;
+  if (!log) {
+    const failed = Boolean(replication?.error);
+    return {
+      available: false,
+      buttonLabel: failed ? "Replication status unavailable" : "Replication",
+      buttonTone: failed ? "warn" : "idle",
+      error: failed ? "The replication log could not be loaded. Try Refresh." : null,
+      lastValue: "–", lastAt: null, lastDetail: "",
+      sentLabel: "Sent to peer", receivedLabel: "Received from peer",
+      sentValue: "–", receivedValue: "–", totalsDetail: "",
+      rows: [], footnote: "",
+    };
+  }
+  const me = log.replicaId ?? "this replica";
+  const peer = log.peerReplicaId ?? log.runs.find((run) => run.peerReplicaId)?.peerReplicaId ?? null;
+  const lastAt = Date.parse(log.lastSuccessfulSyncAt ?? "");
+  const latest = log.runs[0] ?? null;
+  const failingNow = latest?.outcome === "failed"
+    && (!Number.isFinite(lastAt) || Date.parse(latest.finishedAt ?? "") > lastAt);
+  const stale = Number.isFinite(lastAt) && now - lastAt > REPLICATION_STALE_MS;
+  const relative = formatRelativeTime(log.lastSuccessfulSyncAt, now);
+  let buttonLabel;
+  if (failingNow) buttonLabel = relative ? `Replication failing, last ${relative}` : "Replication failing";
+  else if (relative) buttonLabel = `Replicated ${relative}`;
+  else buttonLabel = peer ? "Not replicated yet" : "Replication not configured";
+  const lastCopied = log.runs.find((run) => run.outcome === "completed" && (run.sent > 0 || run.received > 0));
+  const copiedRelative = formatRelativeTime(lastCopied?.finishedAt, now);
+  const rows = log.runs.map((run) => {
+    let tone = "ok";
+    let result = "Completed";
+    if (run.outcome === "failed") {
+      tone = "fail";
+      result = `Failed: ${REPLICATION_FAILURES[run.errorKind] ?? "the exchange did not complete"}`;
+      if (run.repeatCount > 1) result += ` (${run.repeatCount} attempts in a row)`;
+    } else if (run.conflicts > 0) {
+      tone = "warn";
+      result = `Completed, ${plural(run.conflicts, "conflict")} kept for review`;
+    }
+    return {
+      at: run.finishedAt, since: run.repeatCount > 1 ? run.startedAt : null,
+      failed: run.outcome === "failed", sent: run.sent, received: run.received, conflicts: run.conflicts, tone, result,
+    };
+  });
+  const about = peer ? `Replica ${me} exchanges with ${peer}.` : `Replica ${me} has no replication peer configured.`;
+  return {
+    available: true,
+    buttonLabel,
+    buttonTone: failingNow || stale ? "warn" : relative ? "ok" : "idle",
+    error: replication.error ? "The log could not be refreshed. Showing the last loaded data." : null,
+    lastValue: relative ? relative[0].toUpperCase() + relative.slice(1) : "Never",
+    lastAt: log.lastSuccessfulSyncAt,
+    lastDetail: copiedRelative ? `Changes last copied ${copiedRelative}` : "No changes copied yet",
+    sentLabel: peer ? `${me} → ${peer}` : "Sent to peer",
+    receivedLabel: peer ? `${peer} → ${me}` : "Received from peer",
+    sentValue: plural(log.sentLast24h, "change"),
+    receivedValue: plural(log.receivedLast24h, "change"),
+    totalsDetail: "in the last 24 hours",
+    rows,
+    footnote: `${about} Only exchanges that copied changes, and failures, are listed. ${plural(log.unresolvedConflicts, "unresolved conflict")}.`,
+  };
 }
 
 function catalogMemory(item) {

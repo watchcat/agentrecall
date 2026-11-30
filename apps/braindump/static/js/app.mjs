@@ -1,9 +1,11 @@
 import {
   confirmTransfer,
   createInitialState,
+  describeReplication,
   inspectCurrentState,
   isDirty,
   loadList,
+  loadReplicationLog,
   login,
   logout,
   nextPage,
@@ -54,6 +56,35 @@ function setBusy(element, busy) {
   element.setAttribute("aria-busy", busy ? "true" : "false");
 }
 
+const KIND_LABELS = { fact: "Fact", preference: "Preference", goal: "Goal", project: "Project", procedure: "Procedure", event: "Event", other: "Other" };
+const dateTimeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const dateTimeSecondsFormat = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const shortDateFormat = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
+
+function formatWith(format, iso) {
+  const at = new Date(iso ?? "");
+  return Number.isNaN(at.getTime()) ? "" : format.format(at);
+}
+
+/** Stored expiry is an ISO instant; the date-time field edits it in the viewer's time zone. */
+function isoToLocalInput(iso) {
+  const at = new Date(iso || "");
+  if (!iso || Number.isNaN(at.getTime())) return "";
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+}
+
+function localInputToIso(value) {
+  const at = new Date(value || "");
+  if (!value || Number.isNaN(at.getTime())) return "";
+  return at.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function percent(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? `${Math.round(number * 100)}%` : "";
+}
+
 function renderNamespaces(doc, state) {
   const list = byId(doc, "namespace-list");
   if (!list) return;
@@ -69,11 +100,15 @@ function renderNamespaces(doc, state) {
     const name = createTextElement(doc, "span", "namespace-name", item.name);
     const counts = doc.createElement("span");
     counts.className = "namespace-counts";
-    const active = createTextElement(doc, "span", "active-count", `${item.active_count} active`);
+    const active = createTextElement(doc, "span", "active-count", item.active_count);
     active.setAttribute("aria-label", `${item.active_count} active memories`);
-    const conflicts = createTextElement(doc, "span", "conflict-count", `${item.conflict_count} conflicts`);
-    conflicts.setAttribute("aria-label", `${item.conflict_count} unresolved conflicts`);
-    counts.append(active, conflicts);
+    // Conflict counts stay visible whenever there are any, even for an otherwise empty namespace.
+    if (item.conflict_count > 0) {
+      const conflicts = createTextElement(doc, "span", "conflict-count", `${item.conflict_count} ${item.conflict_count === 1 ? "conflict" : "conflicts"}`);
+      conflicts.setAttribute("aria-label", `${item.conflict_count} unresolved conflicts`);
+      counts.append(conflicts);
+    }
+    counts.append(active);
     button.append(name, counts);
     li.append(button);
     list.append(li);
@@ -92,7 +127,7 @@ function renderTags(doc, list, tags, onRemove, className = "chip-list") {
     li.className = "chip";
     li.append(createTextElement(doc, "span", "", tag));
     if (onRemove) {
-      const remove = createTextElement(doc, "button", "chip-remove", "Remove");
+      const remove = createTextElement(doc, "button", "chip-remove", "×");
       remove.type = "button";
       remove.setAttribute("aria-label", `Remove tag ${tag}`);
       remove.addEventListener("click", () => onRemove(tag));
@@ -120,15 +155,25 @@ function renderList(doc, state, onSelect) {
     li.setAttribute("aria-selected", item.id === state.selectedMemoryId ? "true" : "false");
     li.tabIndex = 0;
     li.className = "memory-item-button";
-    const title = item.title || item.id;
     const preview = item.content_preview ?? item.content ?? "";
-    const tags = normalizeTags(item.tags).join(" · ");
-    const meta = [item.kind, tags].filter(Boolean).join(" · ");
-    li.append(
-      createTextElement(doc, "span", "memory-title", title),
-      createTextElement(doc, "span", "memory-preview", preview),
-      createTextElement(doc, "span", "memory-meta", meta),
+    const head = doc.createElement("span");
+    head.className = "memory-head";
+    head.append(
+      createTextElement(doc, "span", item.title ? "memory-title" : "memory-title is-untitled", item.title || "Untitled"),
+      createTextElement(doc, "span", "memory-date", formatWith(shortDateFormat, item.updated_at)),
     );
+    const meta = doc.createElement("span");
+    meta.className = "memory-meta";
+    const dot = doc.createElement("span");
+    dot.className = `kind-dot kind-${KIND_LABELS[item.kind] ? item.kind : "other"}`;
+    dot.setAttribute("aria-hidden", "true");
+    meta.append(
+      dot,
+      createTextElement(doc, "span", "memory-kind", KIND_LABELS[item.kind] ?? item.kind ?? ""),
+      createTextElement(doc, "span", "memory-tags", normalizeTags(item.tags).join(", ")),
+    );
+    if (item.has_unresolved_conflict) meta.append(createTextElement(doc, "span", "conflict-pill", "Conflict"));
+    li.append(head, createTextElement(doc, "span", "memory-preview", preview), meta);
     li.addEventListener("click", () => onSelect(item.id));
     li.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
@@ -182,7 +227,9 @@ function renderEditor(doc, state, handlers) {
   if (kindInput && doc.activeElement !== kindInput) kindInput.value = draft.kind;
   if (confidenceInput && doc.activeElement !== confidenceInput) confidenceInput.value = String(draft.confidence);
   if (importanceInput && doc.activeElement !== importanceInput) importanceInput.value = String(draft.importance);
-  if (expiresInput && doc.activeElement !== expiresInput) expiresInput.value = draft.expiresAtCleared ? "" : draft.expires_at;
+  if (expiresInput && doc.activeElement !== expiresInput) expiresInput.value = draft.expiresAtCleared ? "" : isoToLocalInput(draft.expires_at);
+  setText(byId(doc, "editor-confidence-output"), percent(draft.confidence));
+  setText(byId(doc, "editor-importance-output"), percent(draft.importance));
   if (expiresClear) expiresClear.checked = Boolean(draft.expiresAtCleared);
   if (expiresInput) expiresInput.disabled = Boolean(draft.expiresAtCleared);
   setText(byId(doc, "editor-kind-badge"), draft.kind);
@@ -191,12 +238,19 @@ function renderEditor(doc, state, handlers) {
   setText(byId(doc, "meta-revision"), memory.revision);
   setText(byId(doc, "meta-provenance"), memory.provenance);
   setText(byId(doc, "meta-source-client"), memory.source_client);
-  setText(byId(doc, "meta-created-at"), memory.created_at);
-  setText(byId(doc, "meta-updated-at"), memory.updated_at);
+  setText(byId(doc, "meta-created-at"), formatWith(dateTimeFormat, memory.created_at) || memory.created_at);
+  setText(byId(doc, "meta-updated-at"), formatWith(dateTimeFormat, memory.updated_at) || memory.updated_at);
   setText(byId(doc, "meta-conflict-badge"), memory.has_unresolved_conflict ? "Unresolved conflict" : "No unresolved conflict");
-  setHidden(byId(doc, "save-button"), !isDirty(state));
+  const dirty = isDirty(state);
+  const save = byId(doc, "save-button");
+  if (save && save.getAttribute("aria-busy") !== "true") save.disabled = !dirty;
   const discard = byId(doc, "discard-button");
-  if (discard) discard.disabled = !isDirty(state);
+  if (discard) discard.disabled = !dirty;
+  const dirtyStatus = byId(doc, "editor-dirty-status");
+  if (dirtyStatus) {
+    setText(dirtyStatus, dirty ? "Unsaved changes" : `Saved, revision ${memory.revision}`);
+    dirtyStatus.dataset.dirty = dirty ? "true" : "false";
+  }
   const errorBox = byId(doc, "editor-status-banner");
   const fieldErrors = Object.entries(state.fieldErrors);
   const errorFields = {
@@ -315,6 +369,62 @@ function renderTransferDialog(doc, state) {
   }
 }
 
+function renderReplication(doc, state) {
+  const view = describeReplication(state.replication);
+  const button = byId(doc, "replication-button");
+  if (button) {
+    setText(byId(doc, "replication-button-label"), view.buttonLabel);
+    button.setAttribute("aria-label", `${view.buttonLabel}. Open the replication log.`);
+    button.dataset.tone = view.buttonTone;
+  }
+  const dialog = byId(doc, "replication-dialog");
+  setHidden(dialog, !state.replication.open);
+  if (!dialog || !state.replication.open) return;
+  setText(byId(doc, "replication-error"), view.error);
+  setHidden(byId(doc, "replication-error"), !view.error);
+  const refresh = byId(doc, "replication-refresh-button");
+  if (refresh) {
+    refresh.disabled = state.replication.loading;
+    setText(refresh, state.replication.loading ? "Refreshing…" : "Refresh");
+  }
+  setText(byId(doc, "replication-last-value"), view.lastValue);
+  setText(byId(doc, "replication-last-detail"), [formatWith(dateTimeSecondsFormat, view.lastAt), view.lastDetail].filter(Boolean).join(" · "));
+  setText(byId(doc, "replication-sent-label"), view.sentLabel);
+  setText(byId(doc, "replication-received-label"), view.receivedLabel);
+  setText(byId(doc, "replication-sent-column"), view.sentLabel);
+  setText(byId(doc, "replication-received-column"), view.receivedLabel);
+  setText(byId(doc, "replication-sent-value"), view.sentValue);
+  setText(byId(doc, "replication-received-value"), view.receivedValue);
+  setText(byId(doc, "replication-sent-detail"), view.totalsDetail);
+  setText(byId(doc, "replication-received-detail"), view.totalsDetail);
+  setText(byId(doc, "replication-footnote"), view.footnote);
+  setHidden(byId(doc, "replication-footnote"), !view.footnote);
+  const body = byId(doc, "replication-rows");
+  if (body) {
+    body.replaceChildren();
+    for (const row of view.rows) {
+      const tr = doc.createElement("tr");
+      const when = formatWith(dateTimeSecondsFormat, row.at);
+      const since = formatWith(dateTimeSecondsFormat, row.since);
+      const number = (value) => {
+        const cell = createTextElement(doc, "td", value > 0 ? "num" : "num is-zero", row.failed ? "–" : value);
+        return cell;
+      };
+      const conflicts = number(row.conflicts);
+      if (row.conflicts > 0) conflicts.className = "num has-conflicts";
+      const result = doc.createElement("td");
+      const label = createTextElement(doc, "span", "run-result", row.result);
+      label.dataset.tone = row.tone;
+      result.append(label);
+      tr.append(createTextElement(doc, "td", "", since ? `${since} to ${when}` : when), number(row.sent), number(row.received), conflicts, result);
+      body.append(tr);
+    }
+  }
+  const empty = byId(doc, "replication-empty");
+  setHidden(empty, view.rows.length > 0);
+  setText(empty, view.available ? "No changes have been copied yet." : state.replication.loading ? "Loading the replication log…" : "The replication log is not available.");
+}
+
 export function renderApp(doc, state, handlers = { render: () => {}, loadList: () => {}, selectMemory: () => {} }) {
   setHidden(byId(doc, "login-view"), state.authenticated);
   setHidden(byId(doc, "workspace-view"), !state.authenticated);
@@ -334,13 +444,15 @@ export function renderApp(doc, state, handlers = { render: () => {}, loadList: (
     handlers.render();
     handlers.loadList();
   });
-  const mode = byId(doc, "search-mode-select");
-  if (mode) mode.value = state.searchMode;
+  for (const input of byId(doc, "search-mode-select")?.querySelectorAll('input[type="radio"]') ?? []) {
+    input.checked = input.value === state.searchMode;
+  }
   const query = byId(doc, "search-query-input");
   if (query && doc.activeElement !== query) query.value = state.searchQuery;
   renderList(doc, state, handlers.selectMemory);
   renderEditor(doc, state, handlers);
   renderTransferDialog(doc, state);
+  renderReplication(doc, state);
   const dirtyDialog = byId(doc, "dirty-draft-dialog");
   setHidden(dirtyDialog, !state.pendingTransition);
   const banner = byId(doc, "search-feedback-banner");
@@ -379,7 +491,9 @@ export function createController(doc, fetchImpl = globalThis.fetch) {
   }
   const render = () => {
     renderApp(doc, state, handlers);
-    const nextModal = state.pendingTransition ? "dirty-draft-dialog" : state.transferDialog ? "transfer-dialog" : null;
+    const nextModal = state.pendingTransition ? "dirty-draft-dialog"
+      : state.transferDialog ? "transfer-dialog"
+      : state.replication.open ? "replication-dialog" : null;
     if (nextModal !== activeModal) {
       if (nextModal) {
         if (!activeModal) focusBeforeModal = doc.activeElement;
@@ -419,6 +533,8 @@ export function createController(doc, fetchImpl = globalThis.fetch) {
       event.preventDefault();
       if (activeModal === "dirty-draft-dialog") {
         await resolveDirtyTransition(state, "cancel", fetchImpl);
+      } else if (activeModal === "replication-dialog") {
+        state.replication.open = false;
       } else if (state.transferDialog?.uncertainTimeout) {
         state.statusMessage = "Retry the original transfer before closing this dialog.";
       } else {
@@ -480,6 +596,7 @@ export function createController(doc, fetchImpl = globalThis.fetch) {
     }
     render();
     byId(doc, "search-query-input")?.focus();
+    void refreshReplication();
   });
 
   byId(doc, "logout-button")?.addEventListener("click", async () => {
@@ -551,7 +668,7 @@ export function createController(doc, fetchImpl = globalThis.fetch) {
     setSearchQuery(state, event.currentTarget.value);
   });
   byId(doc, "search-mode-select")?.addEventListener("change", (event) => {
-    setSearchMode(state, event.currentTarget.value);
+    setSearchMode(state, event.target.value);
     void loadCurrentList();
   });
   byId(doc, "clear-search-button")?.addEventListener("click", () => {
@@ -571,17 +688,19 @@ export function createController(doc, fetchImpl = globalThis.fetch) {
     ["editor-title-input", "title"], ["editor-content-input", "content"], ["editor-kind-select", "kind"],
     ["editor-confidence-input", "confidence"], ["editor-importance-input", "importance"], ["editor-expires-input", "expires_at"],
   ];
+  const draftValue = (field, raw) => {
+    if (field === "confidence" || field === "importance") return Number(raw);
+    if (field === "expires_at") return localInputToIso(raw);
+    return raw;
+  };
   for (const [id, field] of editorBindings) {
-    byId(doc, id)?.addEventListener("input", (event) => {
-      updateDraft(state, { [field]: field === "confidence" || field === "importance" ? Number(event.currentTarget.value) : event.currentTarget.value });
-      state.fieldErrors = {};
-      render();
-    });
-    byId(doc, id)?.addEventListener("change", (event) => {
-      updateDraft(state, { [field]: field === "confidence" || field === "importance" ? Number(event.currentTarget.value) : event.currentTarget.value });
-      state.fieldErrors = {};
-      render();
-    });
+    for (const type of ["input", "change"]) {
+      byId(doc, id)?.addEventListener(type, (event) => {
+        updateDraft(state, { [field]: draftValue(field, event.currentTarget.value) });
+        state.fieldErrors = {};
+        render();
+      });
+    }
   }
   for (const [id, field, clearFlag] of [
     ["editor-title-input", "title", "titleCleared"],
@@ -603,7 +722,7 @@ export function createController(doc, fetchImpl = globalThis.fetch) {
   });
   byId(doc, "editor-expires-clear")?.addEventListener("change", (event) => {
     updateDraft(state, { expiresAtCleared: event.currentTarget.checked });
-    if (byId(doc, "editor-expires-input")) byId(doc, "editor-expires-input").value = event.currentTarget.checked ? "" : state.loadedMemory?.expires_at ?? "";
+    if (byId(doc, "editor-expires-input")) byId(doc, "editor-expires-input").value = event.currentTarget.checked ? "" : isoToLocalInput(state.loadedMemory?.expires_at);
     render();
   });
   byId(doc, "editor-clear-tags-button")?.addEventListener("click", () => {
@@ -730,6 +849,28 @@ export function createController(doc, fetchImpl = globalThis.fetch) {
     render();
   });
 
+  const refreshReplication = async () => {
+    if (!state.authenticated) return;
+    const pending = loadReplicationLog(state, fetchImpl);
+    render();
+    await pending;
+    render();
+  };
+  byId(doc, "replication-button")?.addEventListener("click", () => {
+    state.replication.open = true;
+    void refreshReplication();
+  });
+  byId(doc, "replication-refresh-button")?.addEventListener("click", () => void refreshReplication());
+  byId(doc, "replication-close-button")?.addEventListener("click", () => {
+    state.replication.open = false;
+    render();
+  });
+  byId(doc, "replication-dialog")?.addEventListener("click", (event) => {
+    if (event.target !== event.currentTarget) return;
+    state.replication.open = false;
+    render();
+  });
+
   byId(doc, "new-memory-button")?.addEventListener("click", () => {
     state.statusMessage = "New-memory creation is not available in this editing flow.";
     render();
@@ -745,6 +886,12 @@ export function createController(doc, fetchImpl = globalThis.fetch) {
     }
     render();
     if (!state.authenticated) byId(doc, "login-secret-input")?.focus();
+    void refreshReplication();
+    // Keep the "replicated … ago" label honest without a reload; skip while the tab is hidden.
+    globalThis.setInterval?.(() => {
+      if (doc.visibilityState === "hidden") return;
+      void refreshReplication();
+    }, 60_000);
   };
   render();
   return { state, initialize, render, loadList: loadCurrentList };

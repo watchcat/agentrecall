@@ -18,6 +18,7 @@ const GET_PATH: &str = "/_internal/braindump/get";
 const UPDATE_PATH: &str = "/_internal/braindump/update";
 const SEARCH_PATH: &str = "/_internal/braindump/search";
 const TRANSFER_PATH: &str = "/_internal/braindump/transfer";
+const REPLICATION_PATH: &str = "/_internal/braindump/replication";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -70,6 +71,35 @@ pub struct NamespaceSummary {
 #[serde(deny_unknown_fields)]
 pub struct NamespacesOutput {
     pub namespaces: Vec<NamespaceSummary>,
+}
+
+/// One replication log row from the provider replica's point of view. It carries counts and
+/// replica IDs only, never memory content.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationRun {
+    pub started_at: String,
+    pub finished_at: String,
+    pub peer_replica_id: String,
+    pub role: String,
+    pub outcome: String,
+    pub sent_count: u64,
+    pub received_count: u64,
+    pub conflict_count: u64,
+    pub error_kind: Option<String>,
+    pub repeat_count: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationLogOutput {
+    pub replica_id: String,
+    pub peer_replica_id: Option<String>,
+    pub last_successful_sync_at: Option<String>,
+    pub sent_last_24h: u64,
+    pub received_last_24h: u64,
+    pub unresolved_conflicts: u64,
+    pub runs: Vec<ReplicationRun>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -480,6 +510,11 @@ impl UpstreamClient {
             .await
     }
 
+    pub async fn replication_log(&self) -> Result<ReplicationLogOutput, UpstreamError> {
+        self.request(Method::GET, REPLICATION_PATH, None, RequestClass::Read)
+            .await
+    }
+
     pub async fn catalog(&self, input: &CatalogInput) -> Result<CatalogOutput, UpstreamError> {
         let body = serialize_request(input)?;
         self.request(Method::POST, CATALOG_PATH, Some(body), RequestClass::Read)
@@ -777,6 +812,7 @@ mod tests {
                     NAMESPACES_PATH => {
                         json!({"namespaces":[{"name":"personal","active_count":1,"conflict_count":0}]})
                     }
+                    REPLICATION_PATH => replication_log_json(),
                     CATALOG_PATH => {
                         json!({"items":[{"memory":memory,"has_unresolved_conflict":false}],"next_cursor":null,"total_count":1})
                     }
@@ -955,6 +991,35 @@ mod tests {
             set_json.get("expires_at"),
             Some(&json!("2027-01-01T00:00:00Z"))
         );
+    }
+
+    fn replication_log_json() -> Value {
+        json!({
+            "replica_id":"cloud-a","peer_replica_id":"local-a",
+            "last_successful_sync_at":"2026-11-30T13:32:00.000Z",
+            "sent_last_24h":5,"received_last_24h":18,"unresolved_conflicts":1,
+            "runs":[{
+                "started_at":"2026-11-30T13:32:00.000Z","finished_at":"2026-11-30T13:32:00.000Z",
+                "peer_replica_id":"local-a","role":"responder","outcome":"completed",
+                "sent_count":5,"received_count":18,"conflict_count":0,
+                "error_kind":null,"repeat_count":1
+            }]
+        })
+    }
+
+    #[tokio::test]
+    async fn upstream_client_reads_the_replication_log_as_a_bearer_authenticated_get() {
+        let (base_url, server, requests) = start_mock(MockBehavior::Wire).await;
+        let client = test_client(base_url, 4, Duration::from_secs(2));
+        let log = client.replication_log().await.expect("replication log");
+        assert_eq!(log.peer_replica_id.as_deref(), Some("local-a"));
+        assert_eq!((log.sent_last_24h, log.received_last_24h), (5, 18));
+        assert_eq!(log.runs[0].received_count, 18);
+        let recorded = requests.lock().expect("request log").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "GET");
+        assert_eq!(recorded[0].path, REPLICATION_PATH);
+        server.abort();
     }
 
     #[tokio::test]

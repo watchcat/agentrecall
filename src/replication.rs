@@ -114,10 +114,27 @@ async fn run_worker_loop(
         if let Err(error) =
             sync_once(&client, &store, &peer_url, &peer_token, &peer_replica_id).await
         {
-            store.record_replication_failure();
+            store.record_replication_failure_run(&peer_replica_id, failure_kind(&error));
             tracing::warn!(error = %error, "replication exchange failed; durable changes remain queued");
         }
         sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Coarse, content-free failure class for the replication log.
+fn failure_kind(error: &anyhow::Error) -> &'static str {
+    if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+        if error.is_timeout() {
+            "peer_timeout"
+        } else if error.is_decode() {
+            "peer_invalid_response"
+        } else {
+            "peer_unreachable"
+        }
+    } else if error.downcast_ref::<crate::domain::AppError>().is_some() {
+        "local_rejected"
+    } else {
+        "peer_rejected"
     }
 }
 
@@ -317,6 +334,93 @@ pxyEBI5NnfQ4Pb7C8KOhf5Jurr7Q22toifIScm7zSlHN2LAPJiT/0uhJ
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn replication_log_records_moved_changes_and_collapses_repeated_failures() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(
+            &directory.path().join("replication-log.duckdb"),
+            "local-replica",
+            100,
+        )
+        .expect("open store");
+        let auth = acceptance_auth("owner", "cue", &["shared"]);
+        let memory = Memory {
+            id: Uuid::now_v7().to_string(),
+            namespace: "shared".into(),
+            content: "replication log test".into(),
+            title: None,
+            kind: MemoryKind::Fact,
+            tags: Vec::new(),
+            confidence: 1.0,
+            importance: 0.5,
+            provenance: Provenance::UserStated,
+            source_client: "cue".into(),
+            created_at: now_rfc3339(),
+            updated_at: now_rfc3339(),
+            expires_at: None,
+            revision: 1,
+            deleted_at: None,
+            version_event_id: None,
+        };
+        store
+            .save_record(&auth, memory, None, "")
+            .expect("save local event");
+        assert!(
+            store
+                .replication_log(10)
+                .expect("empty log")
+                .runs
+                .is_empty()
+        );
+
+        let exchange = |remote_cursor| {
+            receive_exchange(
+                &store,
+                SyncRequest {
+                    source_replica_id: "peer-replica".into(),
+                    remote_cursor,
+                    events: Vec::new(),
+                },
+            )
+        };
+        // The peer has not applied anything yet: nothing moved, so nothing is logged.
+        exchange(0).expect("idle exchange");
+        assert!(store.replication_log(10).expect("log").runs.is_empty());
+        // The peer confirms the local change; repeating the confirmation adds nothing.
+        exchange(1).expect("acknowledging exchange");
+        exchange(1).expect("repeated acknowledgement");
+
+        store.record_replication_failure_run("peer-replica", "peer_unreachable");
+        store.record_replication_failure_run("peer-replica", "peer_unreachable");
+        store.record_replication_failure_run("peer-replica", "peer_timeout");
+
+        let log = store.replication_log(10).expect("log");
+        assert_eq!(log.replica_id, "local-replica");
+        assert_eq!((log.sent_last_24h, log.received_last_24h), (1, 0));
+        let summary: Vec<_> = log
+            .runs
+            .iter()
+            .map(|run| {
+                (
+                    run.outcome.as_str(),
+                    run.role.as_str(),
+                    run.sent_count,
+                    run.error_kind.as_deref(),
+                    run.repeat_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("failed", "initiator", 0, Some("peer_timeout"), 1),
+                ("failed", "initiator", 0, Some("peer_unreachable"), 2),
+                ("completed", "responder", 1, None, 1),
+            ]
+        );
+        assert_eq!(store.replication_log(1).expect("limited log").runs.len(), 1);
     }
 
     fn acceptance_auth(owner: &str, client: &str, namespaces: &[&str]) -> AuthContext {

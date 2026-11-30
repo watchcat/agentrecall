@@ -43,7 +43,7 @@ MiniMax-M3/thinking drafted the workload template, reporting 7,063 tokens. Manus
 
 ## Public hostname and client setup
 
-The user selected `memory.all-your-base.net`. Its existing DNS resolves to `169.58.231.116`; no DNS record was changed. Only AgentRecall's Host allowlist was rolled, then its dedicated ingress was created with the existing `letsencrypt` ClusterIssuer. `Certificate/agentrecall-tls` is Ready. The public certificate is issued by Let's Encrypt YR2, includes the selected hostname, and expires **25 February 2027 at 20:33:37 UTC**. Cert-manager records a renewal time of 26 January 2027; renewal itself has not yet been exercised.
+The user selected `memory.all-your-base.net`. Its existing DNS resolves to `<node-public-ip>`; no DNS record was changed. Only AgentRecall's Host allowlist was rolled, then its dedicated ingress was created with the existing `letsencrypt` ClusterIssuer. `Certificate/agentrecall-tls` is Ready. The public certificate is issued by Let's Encrypt YR2, includes the selected hostname, and expires **25 February 2027 at 20:33:37 UTC**. Cert-manager records a renewal time of 26 January 2027; renewal itself has not yet been exercised.
 
 The initial public check stopped before reading/sending the bearer because this Mac's Command Line Tools Python default CA store could not build the issuer chain. macOS curl and the installed Certifi and Homebrew bundles validated the certificate independently. Final authenticated verification used the installed Certifi bundle with certificate and hostname checks enabled; no insecure TLS fallback was used. The verifier also refuses redirects to prevent forwarding credentials.
 

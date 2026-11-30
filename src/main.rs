@@ -508,6 +508,9 @@ async fn serve() -> anyhow::Result<()> {
     };
     tracing::info!(replica_id = %store.replica_id(), role = %config.role, "shared-memory service starting");
     let auth = AuthStore::load(&config.tokens_file)?;
+    // Client tokens are a mounted Secret that kubelet refreshes in place, so client changes
+    // apply without restarting the service. An invalid file keeps the last good credentials.
+    let _credential_reloader = auth.spawn_reloader(Duration::from_secs(5));
     let state = AppState::new(config.clone(), auth, memory);
     if let (Some(peer_url), Some(peer_token), Some(peer_replica_id)) = (
         config.peer_url.clone(),

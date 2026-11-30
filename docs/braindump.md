@@ -18,9 +18,10 @@ flowchart LR
   - `GET /braindump/` and `/braindump/static/*` (embedded self-hosted HTML, CSS, ES modules, Inter font, SVG icons, and license notices)
   - `POST /braindump/api/login`, `GET /braindump/api/session`, `POST /braindump/api/logout`
   - `GET /braindump/api/namespaces`, `POST /braindump/api/{catalog,get,update,search,transfer}`
+  - `GET /braindump/api/replication` — replication log for the top-bar status button and log window (counts and replica IDs only, no memory content)
 - **Private probes and upstream routes (never routed publicly):**
   - Companion probe `GET /healthz` on container port `8080`
-  - Native opt-in endpoints `POST /_internal/braindump/{namespaces,catalog,get,update,search,transfer}` on container port `8789`, gated by `AGENTRECALL_BRAINDUMP_API_ENABLED=true` and requiring the dedicated `braindump-operator` bearer credential
+  - Native opt-in endpoints `POST /_internal/braindump/{namespaces,catalog,get,update,search,transfer}` and `GET /_internal/braindump/replication` on container port `8789`, gated by `AGENTRECALL_BRAINDUMP_API_ENABLED=true` and requiring the dedicated `braindump-operator` bearer credential
 
 ## Authentication and browser security
 

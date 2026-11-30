@@ -62,6 +62,36 @@ pub struct NamespacesOutput {
     pub namespaces: Vec<NamespaceSummary>,
 }
 
+/// One replication log row, from this replica's point of view. A completed row is an exchange
+/// that moved data; a failed row stands for `repeat_count` consecutive identical failures
+/// between `started_at` and `finished_at`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationRun {
+    pub started_at: String,
+    pub finished_at: String,
+    pub peer_replica_id: String,
+    pub role: String,
+    pub outcome: String,
+    pub sent_count: u64,
+    pub received_count: u64,
+    pub conflict_count: u64,
+    pub error_kind: Option<String>,
+    pub repeat_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationLogOutput {
+    pub replica_id: String,
+    pub peer_replica_id: Option<String>,
+    pub last_successful_sync_at: Option<String>,
+    pub sent_last_24h: u64,
+    pub received_last_24h: u64,
+    pub unresolved_conflicts: u64,
+    pub runs: Vec<ReplicationRun>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogInput {

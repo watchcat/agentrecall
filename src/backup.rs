@@ -208,6 +208,8 @@ pub fn seed_peer_database(
             "DELETE FROM service_meta WHERE key='last_successful_sync_at'",
             [],
         )?;
+        // The replication log describes the source replica's exchanges, not the new peer's.
+        tx.execute("DELETE FROM replication_runs", [])?;
         tx.commit()?;
         connection
             .execute_batch("CHECKPOINT;")

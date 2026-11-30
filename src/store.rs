@@ -28,7 +28,10 @@ use crate::{
     },
 };
 
-use crate::domain::{CatalogItem, NamespaceSummary, invalid, normalize_namespace};
+use crate::domain::{
+    CatalogItem, NamespaceSummary, ReplicationLogOutput, ReplicationRun, invalid,
+    normalize_namespace,
+};
 
 // No additional imports are needed for the scoped Store methods or their tests.
 
@@ -51,7 +54,14 @@ pub(crate) const MIGRATIONS: &[SqlMigration] = &[
         version: 3,
         sql: include_str!("../migrations/003_current_version_snapshot.sql"),
     },
+    SqlMigration {
+        version: 4,
+        sql: include_str!("../migrations/004_replication_runs.sql"),
+    },
 ];
+
+/// Upper bound on persisted replication log rows; older rows are pruned on insert.
+const REPLICATION_RUN_RETENTION: i64 = 500;
 
 pub(crate) fn migration_checksum(sql: &str) -> String {
     hex::encode(Sha256::digest(sql.as_bytes()))
@@ -588,6 +598,128 @@ impl Store {
         self.operational_metrics
             .replication_failures
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a failed exchange and keep it in the replication log. Consecutive failures of the
+    /// same kind against the same peer collapse into one row so an outage cannot flood the log.
+    pub(crate) fn record_replication_failure_run(&self, peer_replica_id: &str, error_kind: &str) {
+        self.record_replication_failure();
+        let Ok(mut connection) = self.lock() else {
+            return;
+        };
+        let result = (|| -> duckdb::Result<()> {
+            let tx = connection.transaction()?;
+            let latest = tx
+                .query_row(
+                    "SELECT run_seq,outcome,peer_replica_id,error_kind FROM replication_runs
+                     ORDER BY run_seq DESC LIMIT 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let now = now_rfc3339();
+            match latest {
+                Some((run_seq, outcome, peer, kind))
+                    if outcome == "failed"
+                        && peer == peer_replica_id
+                        && kind.as_deref() == Some(error_kind) =>
+                {
+                    tx.execute(
+                        "UPDATE replication_runs SET finished_at=?, repeat_count=repeat_count+1
+                         WHERE run_seq=?",
+                        params![now, run_seq],
+                    )?;
+                }
+                _ => {
+                    insert_replication_run(
+                        &tx,
+                        &now,
+                        peer_replica_id,
+                        "initiator",
+                        "failed",
+                        (0, 0, 0),
+                        Some(error_kind),
+                    )?;
+                }
+            }
+            tx.commit()
+        })();
+        if result.is_err() {
+            tracing::warn!("persisting the failed replication exchange in the log failed");
+        }
+    }
+
+    /// Newest replication log rows plus the totals the BrainDump log window shows.
+    pub fn replication_log(&self, limit: usize) -> Result<ReplicationLogOutput, AppError> {
+        let connection = self.lock()?;
+        let last_successful_sync_at = connection
+            .query_row(
+                "SELECT value FROM service_meta WHERE key='last_successful_sync_at'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let unresolved_conflicts: i64 = connection
+            .query_row("SELECT COUNT(*) FROM replication_conflicts", [], |row| {
+                row.get(0)
+            })
+            .map_err(storage_error)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT started_at,finished_at,peer_replica_id,role,outcome,sent_count,
+                        received_count,conflict_count,error_kind,repeat_count
+                 FROM replication_runs ORDER BY run_seq DESC",
+            )
+            .map_err(storage_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(ReplicationRun {
+                    started_at: row.get(0)?,
+                    finished_at: row.get(1)?,
+                    peer_replica_id: row.get(2)?,
+                    role: row.get(3)?,
+                    outcome: row.get(4)?,
+                    sent_count: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                    received_count: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                    conflict_count: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                    error_kind: row.get(8)?,
+                    repeat_count: u64::try_from(row.get::<_, i64>(9)?).unwrap_or(1),
+                })
+            })
+            .map_err(storage_error)?;
+        let day_ago = Utc::now() - chrono::Duration::hours(24);
+        let mut sent_last_24h = 0_u64;
+        let mut received_last_24h = 0_u64;
+        let mut runs = Vec::new();
+        for row in rows {
+            let run = row.map_err(storage_error)?;
+            let recent = DateTime::parse_from_rfc3339(&run.finished_at)
+                .is_ok_and(|finished| finished.with_timezone(&Utc) >= day_ago);
+            if recent {
+                sent_last_24h = sent_last_24h.saturating_add(run.sent_count);
+                received_last_24h = received_last_24h.saturating_add(run.received_count);
+            }
+            if runs.len() < limit {
+                runs.push(run);
+            }
+        }
+        Ok(ReplicationLogOutput {
+            replica_id: self.replica_id().to_owned(),
+            peer_replica_id: None,
+            last_successful_sync_at,
+            sent_last_24h,
+            received_last_24h,
+            unresolved_conflicts: u64::try_from(unresolved_conflicts).unwrap_or(0),
+            runs,
+        })
     }
 
     /// Turn expired live records into replicated tombstones and compact safe event-log prefixes.
@@ -2285,6 +2417,7 @@ impl Store {
             return Err(AppError::TemporarilyUnavailable);
         }
 
+        let before = replication_progress_in_transaction(&tx, peer_replica_id)?;
         let (accepted_through, touched_scopes) =
             apply_remote_events_in_transaction(&tx, peer_replica_id, events)?;
         tx.execute(
@@ -2296,6 +2429,7 @@ impl Store {
         .map_err(storage_error)?;
         let response_events =
             events_after_in_transaction(&tx, self.replica_id(), remote_cursor, event_limit)?;
+        record_replication_run_in_transaction(&tx, peer_replica_id, "responder", before)?;
         tx.commit().map_err(storage_error)?;
         refresh_remote_scopes(self, &mut connection, touched_scopes);
         Ok((accepted_through, response_events))
@@ -2330,6 +2464,7 @@ impl Store {
             return Err(AppError::TemporarilyUnavailable);
         }
 
+        let before = replication_progress_in_transaction(&tx, peer_replica_id)?;
         let (_, touched_scopes) = apply_remote_events_in_transaction(&tx, peer_replica_id, events)?;
         tx.execute(
             "INSERT INTO replica_state(peer_replica_id,inbound_cursor,outbound_ack) VALUES (?,0,?)
@@ -2338,6 +2473,7 @@ impl Store {
             params![peer_replica_id, accepted_through],
         )
         .map_err(storage_error)?;
+        record_replication_run_in_transaction(&tx, peer_replica_id, "initiator", before)?;
         tx.commit().map_err(storage_error)?;
         refresh_remote_scopes(self, &mut connection, touched_scopes);
         Ok(())
@@ -2539,6 +2675,94 @@ fn inbound_cursor_in_transaction(
     .optional()
     .map(|value| value.unwrap_or(0))
     .map_err(storage_error)
+}
+
+/// Cursor positions and conflict count for one peer: `(inbound_cursor, outbound_ack, conflicts)`.
+fn replication_progress_in_transaction(
+    tx: &Transaction<'_>,
+    peer_replica_id: &str,
+) -> Result<(i64, i64, i64), AppError> {
+    let (inbound, outbound) = tx
+        .query_row(
+            "SELECT inbound_cursor,outbound_ack FROM replica_state WHERE peer_replica_id=?",
+            params![peer_replica_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(storage_error)?
+        .unwrap_or((0, 0));
+    let conflicts: i64 = tx
+        .query_row("SELECT COUNT(*) FROM replication_conflicts", [], |row| {
+            row.get(0)
+        })
+        .map_err(storage_error)?;
+    Ok((inbound, outbound, conflicts))
+}
+
+/// Log an exchange that moved data. The counts are cursor advances inside this transaction, so
+/// they are changes the peer confirmed (sent) and changes newly applied here (received); idle
+/// exchanges, retries and duplicate deliveries add nothing.
+fn record_replication_run_in_transaction(
+    tx: &Transaction<'_>,
+    peer_replica_id: &str,
+    role: &str,
+    before: (i64, i64, i64),
+) -> Result<(), AppError> {
+    let after = replication_progress_in_transaction(tx, peer_replica_id)?;
+    let received = (after.0 - before.0).max(0);
+    let sent = (after.1 - before.1).max(0);
+    let conflicts = (after.2 - before.2).max(0);
+    if sent == 0 && received == 0 && conflicts == 0 {
+        return Ok(());
+    }
+    insert_replication_run(
+        tx,
+        &now_rfc3339(),
+        peer_replica_id,
+        role,
+        "completed",
+        (sent, received, conflicts),
+        None,
+    )
+    .map_err(storage_error)
+}
+
+fn insert_replication_run(
+    tx: &Transaction<'_>,
+    at: &str,
+    peer_replica_id: &str,
+    role: &str,
+    outcome: &str,
+    (sent, received, conflicts): (i64, i64, i64),
+    error_kind: Option<&str>,
+) -> duckdb::Result<()> {
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(run_seq),0)+1 FROM replication_runs",
+        [],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO replication_runs(run_seq,started_at,finished_at,peer_replica_id,role,outcome,
+                                      sent_count,received_count,conflict_count,error_kind,repeat_count)
+         VALUES (?,?,?,?,?,?,?,?,?,?,1)",
+        params![
+            next_seq,
+            at,
+            at,
+            peer_replica_id,
+            role,
+            outcome,
+            sent,
+            received,
+            conflicts,
+            error_kind
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM replication_runs WHERE run_seq<=?",
+        params![next_seq - REPLICATION_RUN_RETENTION],
+    )?;
+    Ok(())
 }
 
 fn apply_remote_events_in_transaction(
@@ -4983,8 +5207,9 @@ mod tests {
             })
             .expect("legacy history");
         assert_eq!(
-            count, 3,
-            "opening the legacy schema applies retention and current-version snapshot migrations"
+            count,
+            i64::try_from(MIGRATIONS.len()).expect("migration count"),
+            "opening the legacy schema applies every later migration"
         );
     }
 

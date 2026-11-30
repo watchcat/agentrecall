@@ -140,6 +140,16 @@ impl MemoryService {
         })
     }
 
+    /// Replication history for the operator's log window. It carries counts and replica IDs
+    /// only, never memory content.
+    pub fn replication_log(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<crate::domain::ReplicationLogOutput, AppError> {
+        require_scope(auth, "memory:read")?;
+        self.store.replication_log(100)
+    }
+
     pub fn catalog(
         &self,
         auth: &AuthContext,

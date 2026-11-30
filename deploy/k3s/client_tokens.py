@@ -149,6 +149,7 @@ def main(argv=None, store=None):
     sub = parser.add_subparsers(dest='command', required=True)
     add = sub.add_parser('add', help='add one client with its own token')
     add.add_argument('--client-id', required=True)
+    add.add_argument('--owner-id', help='owner that holds the shared memory (default: AGENTRECALL_CLIENT_OWNER_ID in .env)')
     add.add_argument('--scopes', default='memory:read,memory:write')
     add.add_argument('--namespaces', default='shared')
     revoke = sub.add_parser('revoke', help='deactivate every active record for one client')
@@ -162,8 +163,11 @@ def main(argv=None, store=None):
                 raise ClientTokenError('AGENTRECALL_SSH must be set in .env')
             store = SecretStore(host)
         if args.command == 'add':
-            token = add_client(store, env_value('AGENTRECALL_OWNER_ID'), args.client_id,
-                               args.scopes, args.namespaces)
+            owner_id = args.owner_id or env_value('AGENTRECALL_CLIENT_OWNER_ID')
+            if not owner_id:
+                raise ClientTokenError('pass --owner-id or set AGENTRECALL_CLIENT_OWNER_ID in .env (the owner of the shared memory, e.g. jacob)')
+            token = add_client(store, owner_id, args.client_id, args.scopes, args.namespaces)
+            print(f'Owner {owner_id}, namespaces {args.namespaces}.')
             print(f'Added client {args.client_id}. The service applies it within about a minute, without restart.')
             print(f'Token (shown once, copy it to the client now): {token}')
         elif args.command == 'revoke':

@@ -134,6 +134,30 @@ class ClientTokensTest(unittest.TestCase):
         with self.assertRaises(client_tokens.ClientTokenError):
             store.read()
 
+    def env_from(self, values):
+        return lambda name, *a, **k: values.get(name, '')
+
+    def test_add_owner_comes_from_flag_or_client_owner_setting_not_legacy_owner(self):
+        cluster, store = self.store()
+        env = {'AGENTRECALL_OWNER_ID': 'deployment-test', 'AGENTRECALL_CLIENT_OWNER_ID': 'jacob'}
+        with mock.patch.object(client_tokens, 'env_value', self.env_from(env)), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(client_tokens.main(['add', '--client-id', 'from-env'], store=store), 0)
+            self.assertEqual(client_tokens.main(['add', '--client-id', 'from-flag', '--owner-id', 'alice'], store=store), 0)
+        owners = {r['client_id']: r['owner_id'] for r in cluster.records}
+        self.assertEqual(owners['from-env'], 'jacob')
+        self.assertEqual(owners['from-flag'], 'alice')
+
+    def test_add_without_any_owner_is_refused_and_writes_nothing(self):
+        cluster, store = self.store()
+        err = io.StringIO()
+        with mock.patch.object(client_tokens, 'env_value', self.env_from({'AGENTRECALL_OWNER_ID': 'deployment-test'})), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = client_tokens.main(['add', '--client-id', 'no-owner'], store=store)
+        self.assertEqual(code, 1)
+        self.assertIn('AGENTRECALL_CLIENT_OWNER_ID', err.getvalue())
+        self.assertEqual(cluster.replace_calls, 0)
+
     def test_main_prints_token_once_and_reports_errors_on_stderr(self):
         cluster, store = self.store()
         out, err = io.StringIO(), io.StringIO()

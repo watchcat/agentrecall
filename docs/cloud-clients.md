@@ -13,8 +13,10 @@ Any number of clients can connect to the cloud AgentRecall endpoint, `https://me
 Run from the repository root, where the git-ignored `.env` lives:
 
 ```sh
-python3 deploy/k3s/client_tokens.py add --client-id hermes-office
+python3 deploy/k3s/client_tokens.py add --client-id hermes-office --owner-id jacob
 ```
+
+The owner must be the one that holds the shared memory (currently `jacob`). Set `AGENTRECALL_CLIENT_OWNER_ID=jacob` in `.env` to make it the default. The helper refuses to add a client without an owner. It does not fall back to `AGENTRECALL_OWNER_ID`, which is the legacy base-client owner (`deployment-test`) and does not see the shared memories.
 
 The command prints the token once. Copy it straight into that client's secret store. It is never written to `.env` or to the repository, and it cannot be shown again. To change the defaults, pass `--scopes memory:read` or `--namespaces shared,hermes`. Scopes may be `memory:read`, `memory:write` and `memory:delete`. Default scopes are `memory:read,memory:write`. Delete is for operator clients only.
 

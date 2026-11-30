@@ -25,6 +25,14 @@ A future managed Cloudflare node was documented in [ADR-001](docs/adr/0001-manag
 - A native k3s deployment script (`deploy-k8s.sh`) with private dotenv configuration, explicit semantic model provisioning, HTTPS-only ingress and optional receiver pairing.
 - An optional private Rust/Axum web companion (`apps/braindump`) for structural namespace browsing, revision-checked editing, tags, duplication, explicit lexical/semantic/hybrid search, and per-item namespace copy/move; see [the BrainDump guide](docs/braindump.md).
 
+## Browse and edit memories
+
+The optional private [BrainDump web companion](docs/braindump.md) lets operators browse active memories in their authorized namespaces, search and filter them, and edit records with revision checks. It also supports tags, duplication, and per-item copy or move between authorized namespaces, while accessing memory through the AgentRecall service rather than opening the DuckDB file.
+
+![BrainDump memory browser and editor with the replication log open](docs/images/braindump-memory-ui.png)
+
+*The screenshot shows the memory workspace alongside a replication log summarizing recent local-to-cloud and cloud-to-local runs.*
+
 ## Architecture
 
 A request enters through the MCP HTTP boundary, where the service checks the request origin and host, authenticates the bearer credential, and applies rate limits. The five MCP tools call the memory service, which applies owner/namespace authorization and revision rules before reading or writing the canonical DuckDB records. Search indexes and embeddings are derived projections, not the source of truth.

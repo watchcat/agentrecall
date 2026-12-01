@@ -79,8 +79,11 @@ jobs:
             . -> target
             apps/braindump -> target
 
+      # Dependencies are optimized for the test build only: the suite spends
+      # nearly all its time inside the bundled DuckDB, which runs about seven
+      # times faster at opt-level 3. The slower dependency build is cached.
       - name: Run all-target tests
-        run: cargo test --all-targets
+        run: cargo test --all-targets --config 'profile.dev.package."*".opt-level=3'
 
       - name: Check BrainDump companion targets
         run: cargo check --locked --manifest-path apps/braindump/Cargo.toml --all-targets

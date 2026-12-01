@@ -49,7 +49,9 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 # The test suite spends nearly all its time inside the bundled DuckDB, which
-# runs about seven times faster when optimized. Only test builds are affected;
-# the first build after a dependency change is slower.
+# runs several times faster when optimized. Only test builds are affected.
+# Debug info is dropped for dependencies because optimized DuckDB with debug
+# info takes over half an hour to build on a CI runner.
 [profile.test.package."*"]
 opt-level = 3
+debug = false

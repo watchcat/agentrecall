@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -11,9 +12,15 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+
+# The Rust work is split into three jobs that run side by side. Each keeps its
+# own build cache, because lint, test and release builds share no artifacts and
+# the bundled DuckDB build dominates every one of them when it is cold.
 jobs:
-  checks:
-    name: Rust 1.100.0 checks
+  lint:
+    name: Rust 1.100.0 lint and dependency policy
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
@@ -24,27 +31,16 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Install cargo-deny
+      - name: Install cargo-deny and cargo-audit
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
+          tool: cargo-deny,cargo-audit
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run strict Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
-
-      - name: Run all-target tests
-        run: cargo test --all-targets
-
-      - name: Build release binaries
-        run: cargo build --release
+      - name: Check BrainDump companion formatting
+        run: cargo fmt --manifest-path apps/braindump/Cargo.toml --all -- --check
 
       - name: Check dependency policy
         run: cargo deny check
@@ -53,8 +49,38 @@ jobs:
       - name: Audit dependencies for advisories
         run: cargo audit --ignore RUSTSEC-2026-0543
 
-      - name: Check BrainDump companion formatting
-        run: cargo fmt --manifest-path apps/braindump/Cargo.toml --all -- --check
+      - name: Restore build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/braindump -> target
+
+      - name: Run strict Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run BrainDump companion strict Clippy
+        run: cargo clippy --locked --manifest-path apps/braindump/Cargo.toml --all-targets -- -D warnings
+
+  test:
+    name: Rust 1.100.0 tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Restore build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/braindump -> target
+
+      - name: Run all-target tests
+        run: cargo test --all-targets
 
       - name: Check BrainDump companion targets
         run: cargo check --locked --manifest-path apps/braindump/Cargo.toml --all-targets
@@ -62,14 +88,27 @@ jobs:
       - name: Run BrainDump companion tests
         run: cargo test --locked --manifest-path apps/braindump/Cargo.toml
 
-      - name: Run BrainDump companion strict Clippy
-        run: cargo clippy --locked --manifest-path apps/braindump/Cargo.toml --all-targets -- -D warnings
-
       - name: Check BrainDump ES modules and state tests
         run: |
           node --check apps/braindump/static/js/app.mjs
           node --check apps/braindump/static/js/state.mjs
           node --test apps/braindump/tests/*.test.mjs
+
+  release:
+    name: Rust 1.100.0 release build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Restore build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release
 
   shell:
     name: Deployment script checks

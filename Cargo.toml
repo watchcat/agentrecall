@@ -47,3 +47,9 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
+
+# The test suite spends nearly all its time inside the bundled DuckDB, which
+# runs about seven times faster when optimized. Only test builds are affected;
+# the first build after a dependency change is slower.
+[profile.test.package."*"]
+opt-level = 3

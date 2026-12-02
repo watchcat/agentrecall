@@ -3672,6 +3672,72 @@ fn is_expired(value: Option<&str>) -> bool {
         .is_some_and(|timestamp| timestamp.with_timezone(&Utc) <= Utc::now())
 }
 
+fn resolve_payloads_equivalent(a: &MutationPayload, b: &MutationPayload) -> bool {
+    match (a, b) {
+        (MutationPayload::Record(left), MutationPayload::Record(right)) => {
+            let mut left = left.clone();
+            let mut right = right.clone();
+            for record in [&mut left, &mut right] {
+                record.revision = 0;
+                record.updated_at = String::new();
+                record.deleted_at = None;
+                record.version_event_id = None;
+            }
+            left == right
+        }
+        (MutationPayload::Tombstone(left), MutationPayload::Tombstone(right)) => {
+            left.memory_id == right.memory_id && left.namespace == right.namespace
+        }
+        _ => false,
+    }
+}
+
+fn load_current_version_event(
+    tx: &Transaction<'_>,
+    version_event_id: Option<&str>,
+) -> duckdb::Result<Option<MutationEvent>> {
+    let Some(version_event_id) = version_event_id else {
+        return Ok(None);
+    };
+    let Some(json) = tx
+        .query_row(
+            "SELECT current_version_event_json FROM memories WHERE version_event_id=?",
+            params![version_event_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_str(&json).map(Some).map_err(|error| {
+        duckdb::Error::FromSqlConversionFailure(0, duckdb::types::Type::Text, Box::new(error))
+    })
+}
+
+fn conflict_audit_shares_branch_set(
+    tx: &Transaction<'_>,
+    owner_id: &str,
+    memory_id: &str,
+    first: &str,
+    second: &str,
+) -> duckdb::Result<bool> {
+    // Branch event IDs are unique per conflict generation, so any audited set
+    // containing both IDs proves the two resolutions chose branches of the same
+    // conflict. Searching all rows avoids depending on audited timestamps,
+    // which for replicated resolutions carry the origin replica's clock.
+    let mut statement = tx.prepare(
+        "SELECT branch_event_ids_json FROM conflict_audit WHERE owner_id=? AND memory_id=? AND action IN ('resolve','replicated_resolve','concurrent_resolve')",
+    )?;
+    let rows = statement.query_map(params![owner_id, memory_id], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let ids: Vec<String> = serde_json::from_str(&row?).unwrap_or_default();
+        if ids.iter().any(|id| id == first) && ids.iter().any(|id| id == second) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn apply_event(tx: &Transaction<'_>, event: &MutationEvent) -> duckdb::Result<()> {
     let current = tx
         .query_row(
@@ -3725,25 +3791,106 @@ fn apply_event(tx: &Transaction<'_>, event: &MutationEvent) -> duckdb::Result<()
         .optional()?;
     let current_version = current.as_ref().and_then(|(version, _)| version.clone());
     if matches!(&event.operation, MutationOperation::Resolve) {
-        let branches: Vec<MutationEvent> = conflict_exists
-            .as_ref()
-            .map(|json| serde_json::from_str(json))
-            .transpose()
-            .map_err(|error| {
-                duckdb::Error::FromSqlConversionFailure(
-                    0,
-                    duckdb::types::Type::Text,
-                    Box::new(error),
-                )
-            })?
-            .unwrap_or_default();
         let selected_id = event.base_event_id.as_deref().ok_or_else(|| {
             duckdb::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                 "resolution must identify a chosen branch",
             )))
         })?;
-        let selected_is_known = branches.iter().any(|branch| branch.event_id == selected_id)
-            || (branches.is_empty() && current_version.as_deref() == Some(selected_id));
+        // Case 1: an open replication conflict exists; the chosen branch must be one of its
+        // retained branches.
+        if let Some(conflict_json) = &conflict_exists {
+            let branches: Vec<MutationEvent> =
+                serde_json::from_str(conflict_json).map_err(|error| {
+                    duckdb::Error::FromSqlConversionFailure(
+                        0,
+                        duckdb::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+            if !branches.iter().any(|branch| branch.event_id == selected_id)
+                && !(branches.is_empty() && current_version.as_deref() == Some(selected_id))
+            {
+                return Err(duckdb::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other("resolution branch is not present"),
+                )));
+            }
+            match &event.payload {
+                MutationPayload::Record(memory)
+                    if memory.id == event.memory_id && memory.namespace == event.namespace =>
+                {
+                    write_current_version(tx, event)?
+                }
+                MutationPayload::Tombstone(tombstone)
+                    if tombstone.memory_id == event.memory_id
+                        && tombstone.namespace == event.namespace =>
+                {
+                    write_current_version(tx, event)?;
+                }
+                _ => {
+                    return Err(duckdb::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other("resolution payload does not match record identity"),
+                    )));
+                }
+            }
+            let branch_ids: Vec<&str> = branches
+                .iter()
+                .map(|branch| branch.event_id.as_str())
+                .collect();
+            tx.execute(
+                "INSERT INTO conflict_audit(audit_id,owner_id,memory_id,action,branch_event_ids_json,actor_id,created_at) VALUES (?,?,?,?,?,?,?)",
+                params![Uuid::now_v7().to_string(),event.owner_id,event.memory_id,"replicated_resolve",serde_json::to_string(&branch_ids).unwrap_or_default(),event.client_id,event.created_at],
+            )?;
+            tx.execute(
+                "DELETE FROM replication_conflicts WHERE owner_id=? AND memory_id=?",
+                params![event.owner_id, event.memory_id],
+            )?;
+            return Ok(());
+        }
+        // Case 2: no open conflict, but the current version is itself a Resolve.
+        let current_event = load_current_version_event(tx, current_version.as_deref())?;
+        if let Some(current_event) =
+            current_event.filter(|current| matches!(current.operation, MutationOperation::Resolve))
+        {
+            // Case 2a: convergent duplicate of the resolution already applied.
+            if current_event.base_event_id.as_deref() == Some(selected_id)
+                && resolve_payloads_equivalent(&current_event.payload, &event.payload)
+            {
+                return Ok(());
+            }
+            // Case 2b: both resolutions chose branches from the same audited conflict.
+            if let Some(local_base) = current_event.base_event_id.as_deref()
+                && local_base != selected_id
+                && conflict_audit_shares_branch_set(
+                    tx,
+                    &event.owner_id,
+                    &event.memory_id,
+                    local_base,
+                    selected_id,
+                )?
+            {
+                let branches = vec![current_event.clone(), event.clone()];
+                tx.execute(
+                    "INSERT INTO replication_conflicts(owner_id,memory_id,namespace,branches_json,created_at) VALUES (?,?,?,?,?)",
+                    params![event.owner_id, event.memory_id, event.namespace, serde_json::to_string(&branches).unwrap_or_default(), now_rfc3339()],
+                )?;
+                let branch_ids: Vec<&str> = branches
+                    .iter()
+                    .map(|branch| branch.event_id.as_str())
+                    .collect();
+                tx.execute(
+                    "INSERT INTO conflict_audit(audit_id,owner_id,memory_id,action,branch_event_ids_json,actor_id,created_at) VALUES (?,?,?,?,?,?,?)",
+                    params![Uuid::now_v7().to_string(),event.owner_id,event.memory_id,"concurrent_resolve",serde_json::to_string(&branch_ids).unwrap_or_default(),event.client_id,event.created_at],
+                )?;
+                return Ok(());
+            }
+            // Case 2c: a Resolve over a different, unaudited base is an unknown branch.
+            return Err(duckdb::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::other("resolution branch is not present"),
+            )));
+        }
+        // Case 3: no open conflict and the current version is not a Resolve; preserve the
+        // existing fallback that only accepts a resolution of the current version itself.
+        let selected_is_known = current_version.as_deref() == Some(selected_id);
         if !selected_is_known {
             return Err(duckdb::Error::ToSqlConversionFailure(Box::new(
                 std::io::Error::other("resolution branch is not present"),
@@ -3767,10 +3914,7 @@ fn apply_event(tx: &Transaction<'_>, event: &MutationEvent) -> duckdb::Result<()
                 )));
             }
         }
-        let branch_ids: Vec<&str> = branches
-            .iter()
-            .map(|branch| branch.event_id.as_str())
-            .collect();
+        let branch_ids: Vec<&str> = Vec::new();
         tx.execute(
             "INSERT INTO conflict_audit(audit_id,owner_id,memory_id,action,branch_event_ids_json,actor_id,created_at) VALUES (?,?,?,?,?,?,?)",
             params![Uuid::now_v7().to_string(),event.owner_id,event.memory_id,"replicated_resolve",serde_json::to_string(&branch_ids).unwrap_or_default(),event.client_id,event.created_at],

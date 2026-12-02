@@ -335,10 +335,17 @@ class DeployGuardTests(unittest.TestCase):
         build.assert_not_called()
         imported.assert_not_called()
 
-    def test_multiple_existing_clients_are_not_removed(self):
+    def test_extra_clients_added_outside_env_are_allowed(self):
         secret = self.state["secret"]
         records = json.loads(base64.b64decode(secret["data"]["tokens.json"]))
         records.append({**records[0], "client_id": "another-client"})
+        secret["data"]["tokens.json"] = base64.b64encode(json.dumps(records).encode()).decode()
+        self.guard()
+
+    def test_base_client_missing_from_secret_is_refused(self):
+        secret = self.state["secret"]
+        records = json.loads(base64.b64decode(secret["data"]["tokens.json"]))
+        records = [{**records[0], "client_id": "another-client"}]
         secret["data"]["tokens.json"] = base64.b64encode(json.dumps(records).encode()).decode()
         with self.assertRaises(self.module.DeployError):
             self.guard()

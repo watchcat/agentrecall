@@ -257,6 +257,41 @@ pub fn seed_peer_database(
     Ok(seed_report)
 }
 
+/// Compare stored JSON with a value re-serialized from typed domain structs.
+///
+/// `f32` fields serialize through `f64`, so a stored `0.9` re-serializes as
+/// `0.8999999761581421`. Both numbers denote the same `f32`, so floats are
+/// compared at `f32` precision. Integers, strings, booleans, nulls, object key
+/// sets, and array lengths are still compared exactly, and an integer never
+/// matches a float.
+fn json_values_match(stored: &serde_json::Value, expected: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (stored, expected) {
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| json_values_match(value, other))
+                })
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(a, b)| json_values_match(a, b))
+        }
+        (Value::Number(left), Value::Number(right)) => {
+            left == right
+                || (left.is_f64()
+                    && right.is_f64()
+                    && matches!(
+                        (left.as_f64(), right.as_f64()),
+                        (Some(a), Some(b)) if (a as f32) == (b as f32)
+                    ))
+        }
+        _ => stored == expected,
+    }
+}
+
 /// Open an existing database read-only and validate its physical and replication state.
 pub fn verify_database(path: &Path) -> anyhow::Result<BackupVerification> {
     ensure_regular_file(path, "database")?;
@@ -266,42 +301,6 @@ pub fn verify_database(path: &Path) -> anyhow::Result<BackupVerification> {
     verify_connection(&connection)
 }
 
-/// Normalize explicitly typed `f32` fields so equivalent decimal spellings compare
-/// equal. `serde_json::to_string(&0.1f32)` emits `0.1`, which parses back as a
-/// `Value::Number` holding `f64(0.1)`, while `serde_json::to_value(&0.1f32)` holds
-/// `f64(f32(0.1) as f64)` (`0.10000000149011612`). Only the typed
-/// `confidence`/`importance` fields are normalized, at the top level (a `Memory`
-/// document) or under `value` (a `Record` payload); every other number still
-/// compares exactly.
-fn normalize_typed_f32_fields(value: &mut serde_json::Value) {
-    fn normalize_object(map: &mut serde_json::Map<String, serde_json::Value>) {
-        for key in ["confidence", "importance"] {
-            let narrowed = map
-                .get(key)
-                .and_then(|number| number.as_f64())
-                .map(|float| (float as f32) as f64);
-            if let Some(narrowed) = narrowed
-                && let Some(number) = serde_json::Number::from_f64(narrowed)
-            {
-                map.insert(key.to_owned(), serde_json::Value::Number(number));
-            }
-        }
-    }
-    if let Some(map) = value.as_object_mut() {
-        normalize_object(map);
-        if let Some(nested) = map.get_mut("value").and_then(|inner| inner.as_object_mut()) {
-            normalize_object(nested);
-        }
-    }
-}
-
-fn typed_f32_values_equal(stored: &serde_json::Value, expected: &serde_json::Value) -> bool {
-    let mut stored = stored.clone();
-    let mut expected = expected.clone();
-    normalize_typed_f32_fields(&mut stored);
-    normalize_typed_f32_fields(&mut expected);
-    stored == expected
-}
 
 fn verify_connection(connection: &Connection) -> anyhow::Result<BackupVerification> {
     let mut migrations = Vec::new();
@@ -466,10 +465,9 @@ fn verify_connection(connection: &Connection) -> anyhow::Result<BackupVerificati
             );
             let operation_value: serde_json::Value = serde_json::from_str(&operation_json)?;
             let payload_value: serde_json::Value = serde_json::from_str(&payload_json)?;
-            let expected_payload = serde_json::to_value(&event.payload)?;
             anyhow::ensure!(
-                operation_value == serde_json::to_value(&event.operation)?
-                    && typed_f32_values_equal(&payload_value, &expected_payload),
+                json_values_match(&operation_value, &serde_json::to_value(&event.operation)?)
+                    && json_values_match(&payload_value, &serde_json::to_value(&event.payload)?),
                 "mutation operation/payload columns disagree with event JSON for {event_id}"
             );
             let stored_idempotency = idempotency_json
@@ -611,9 +609,8 @@ fn verify_connection(connection: &Connection) -> anyhow::Result<BackupVerificati
                         serde_json::from_str(memory_json.as_deref().with_context(|| {
                             format!("current record JSON missing for {event_id}")
                         })?)?;
-                    let expected_memory = serde_json::to_value(memory)?;
                     anyhow::ensure!(
-                        typed_f32_values_equal(&stored_memory, &expected_memory),
+                        json_values_match(&stored_memory, &serde_json::to_value(memory)?),
                         "current record JSON disagrees with event snapshot {event_id}"
                     );
                 }
@@ -929,6 +926,62 @@ mod tests {
             verify_database(&restored_path).expect("verify restored file"),
             source_report
         );
+    }
+
+    #[test]
+    fn backup_accepts_f32_scores_that_do_not_round_trip_exactly_through_f64() {
+        // Regression: a stored confidence of 0.9 is not exactly representable
+        // as f32, so re-serializing the typed event widened it and the verifier
+        // reported a false mismatch. The backup must accept this database.
+        let directory = tempdir().expect("temporary directory");
+        let local_path = directory.path().join("local.duckdb");
+        let backup_path = directory.path().join("local.backup.duckdb");
+        let restored_path = directory.path().join("restored.duckdb");
+        let local = Store::open(&local_path, "local-replica", 100).expect("open local store");
+        let mut memory = record("non-exact f32 scores");
+        memory.confidence = 0.9;
+        memory.importance = 0.65;
+        local
+            .save_record(&auth("owner", "cue"), memory, None, "")
+            .expect("save scored record");
+        drop(local);
+
+        let source_report =
+            backup_database(&local_path, &backup_path).expect("create backup of f32-scored record");
+        let restored_report = restore_database(&backup_path, &restored_path, true)
+            .expect("verified restore of f32-scored record");
+        assert_eq!(restored_report, source_report);
+    }
+
+    #[test]
+    fn json_match_tolerates_only_f32_float_precision() {
+        let widened = serde_json::to_value(0.9f32).expect("serialize f32");
+        let stored: serde_json::Value = serde_json::from_str("0.9").expect("parse stored float");
+        assert!(json_values_match(&stored, &widened));
+        assert!(!json_values_match(
+            &serde_json::from_str::<serde_json::Value>("0.91").expect("parse"),
+            &widened
+        ));
+        assert!(!json_values_match(
+            &serde_json::from_str::<serde_json::Value>("1").expect("parse integer"),
+            &serde_json::to_value(1.0f32).expect("serialize f32")
+        ));
+        assert!(!json_values_match(
+            &serde_json::json!({"a": 1, "b": 2}),
+            &serde_json::json!({"a": 1})
+        ));
+        assert!(!json_values_match(
+            &serde_json::json!([1, 2]),
+            &serde_json::json!([1, 2, 3])
+        ));
+        assert!(!json_values_match(
+            &serde_json::json!("save"),
+            &serde_json::json!("update")
+        ));
+        assert!(json_values_match(
+            &serde_json::json!({"confidence": 0.9, "tags": ["a"]}),
+            &serde_json::json!({"confidence": 0.9, "tags": ["a"]})
+        ));
     }
 
     #[test]

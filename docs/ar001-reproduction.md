@@ -2,7 +2,7 @@
 
 **Date:** 26 November 2026. **Author:** Manus AI.
 
-**Outcome:** AR-001 dynamically reproduced; issue remains open. MiniMax drafted the tests, Manus reviewed and verified them. No production fix, commit, push or deployment.
+**Outcome:** AR-001 dynamically reproduced; issue remains open. MiniMax drafted the tests, Manus reviewed and verified them. No production fix, commit, push or deployment. *(Superseded: the production fix has since been implemented — see [Fix](#fix) below. Live deployment is still a separate gate.)*
 
 ## Observed failure
 
@@ -78,6 +78,10 @@ python3 .manus/minimax/delegate.py \
 The first, larger request timed out after 240 seconds without returning code; its usage is unavailable. The smaller request succeeded in **507.451 seconds** and reported **48,233 total tokens**: 4,542 input, 43,563 output and 128 cache-read tokens. This establishes working delegation, not a claim that thinking-mode coding is always fast or inexpensive. Provider charges and timeout charges were not measured.
 
 The successful CLI result used a JSON object for structured output. The first wrapper incorrectly expected a string; Manus corrected that adapter and recovered the already-returned draft without another model call. Review also replaced speculative conflict-field scanning with the actual typed `branches` contract, used canonical timestamp formatting, strengthened resolution/rollback assertions and removed unchecked cursor unwraps.
+
+## Fix
+
+The production fix is implemented in `apply_event`'s `Resolve` handling in `src/store.rs`. When no open conflict exists but the current version is itself a `Resolve`, the receiver loads that current resolution and classifies the incoming one: same chosen branch with an equivalent payload (ignoring revision and timestamp fields) converges silently; different chosen branches that both appear in an audited `conflict_audit` branch set for that record create a new explicit second-order conflict retaining both `Resolve` events (audit action `concurrent_resolve`) while the inbound cursor still advances; any other branch is still rejected atomically. The characterization tests in `src/ar001_reproduction_tests.rs` now assert this contract — both delivery orders, same-branch convergence, exact-replay idempotency, unknown-branch rejection, plus the single-resolver control — instead of asserting the stall. No wire-format, schema, cursor, or sequence rules changed, and there is no last-writer-wins or sequence skipping. Backup, restore, and `seed-peer` needed no changes: a pending second-order conflict is an ordinary `replication_conflicts` row, so it is copied and preserved whole-file like any other conflict. Mixed old/new builds degrade asymmetrically but safely — an unupgraded node may still stall atomically at the preceding cursor until upgraded; do not edit cursors or conflict rows by hand.
 
 ## Scope still open
 

@@ -221,17 +221,23 @@ def normalize_record(record):
 
 
 def classify_credentials(actual_records, base_records, cfg):
-    """Return 'unchanged' or 'add'; every other difference is refused.
+    """Return 'unchanged' or 'add'; a missing or changed base record is refused.
 
-    base_records are the non-operator records expected from .env; prior records must be identical.
+    base_records are the non-operator records expected from .env. Each one must be present, equal after
+    normalization, and is never removed or rotated. Records added outside .env (for example by
+    deploy/k3s/client_tokens.py) are allowed and are left untouched by the patch.
     """
     require(isinstance(actual_records, list) and all(isinstance(r, dict) for r in actual_records), 'Existing credential data is invalid')
     operators = [r for r in actual_records if r.get('client_id') == OPERATOR_CLIENT_ID]
     others = [r for r in actual_records if r.get('client_id') != OPERATOR_CLIENT_ID]
-    actual = sorted(normalize_record(r) for r in others)
-    expected = sorted(normalize_record(r) for r in base_records)
-    require(len(actual) == len(expected) and all(hmac.compare_digest(a.encode(), e.encode()) for a, e in zip(actual, expected)),
-            'Existing credentials differ from .env; refusing implicit rotation or client removal')
+    remaining = {}
+    for record in others:
+        key = normalize_record(record)
+        remaining[key] = remaining.get(key, 0) + 1
+    for record in base_records:
+        key = normalize_record(record)
+        require(remaining.get(key, 0) > 0, 'Existing credentials differ from .env; refusing implicit rotation or client removal')
+        remaining[key] -= 1
     if not cfg.get('BRAINDUMP_ENABLED'):
         require(not operators, 'Existing BrainDump operator credential; refusing implicit removal (use --with-braindump)')
         return 'unchanged'

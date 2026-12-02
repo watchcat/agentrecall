@@ -301,7 +301,6 @@ pub fn verify_database(path: &Path) -> anyhow::Result<BackupVerification> {
     verify_connection(&connection)
 }
 
-
 fn verify_connection(connection: &Connection) -> anyhow::Result<BackupVerification> {
     let mut migrations = Vec::new();
     {

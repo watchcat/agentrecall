@@ -431,11 +431,49 @@ impl Store {
         }
     }
 
+    /// Directional pending-event snapshot for one peer direction. Callers pass
+    /// the effective peer: the outbound peer when one is configured, otherwise
+    /// the trusted inbound peer on a receiver-only node. The queue/lag counts
+    /// retained events originated here that this peer has not yet acknowledged
+    /// (durable `outbound_ack` state), so duplicates never double count and
+    /// only evidence-backed acknowledgement drains them. `None` means no peer
+    /// direction is configured and reports zero queue/lag.
+    ///
+    /// Blocking variant for diagnostic and off-probe callers that can afford
+    /// to wait on the single-writer guard (also exercised by the replication
+    /// worker tests). Probe paths must use [`Store::try_operational_snapshot`]
+    /// instead so bulk semantic work cannot stall health past the timeout.
+    #[allow(dead_code)]
     pub fn operational_snapshot(
         &self,
         peer_replica_id: Option<&str>,
     ) -> Result<OperationalSnapshot, AppError> {
-        let connection = self.lock()?;
+        self.snapshot_inner(peer_replica_id, true)
+    }
+
+    /// Non-blocking variant of [`Store::operational_snapshot`] for the
+    /// health/readiness path. It never waits for the single-writer database
+    /// lock: while a bulk save, backfill, or replication exchange holds the
+    /// lock (including synchronous embedding inference under the guard), this
+    /// returns [`AppError::TemporarilyUnavailable`] immediately so probes fail
+    /// fast with an explicit 503 instead of queueing past the probe timeout.
+    pub fn try_operational_snapshot(
+        &self,
+        peer_replica_id: Option<&str>,
+    ) -> Result<OperationalSnapshot, AppError> {
+        self.snapshot_inner(peer_replica_id, false)
+    }
+
+    fn snapshot_inner(
+        &self,
+        peer_replica_id: Option<&str>,
+        blocking: bool,
+    ) -> Result<OperationalSnapshot, AppError> {
+        let connection = if blocking {
+            self.lock()?
+        } else {
+            self.try_lock()?
+        };
         let unresolved_conflicts = connection
             .query_row("SELECT COUNT(*) FROM replication_conflicts", [], |row| {
                 row.get(0)
@@ -504,7 +542,11 @@ impl Store {
         drop(connection);
 
         let hnsw_active = self.semantic_ready() && self.vss_available();
-        let hnsw_index_estimated_bytes = self.estimate_hnsw_index_bytes()?;
+        let hnsw_index_estimated_bytes = if blocking {
+            self.estimate_hnsw_index_bytes()?
+        } else {
+            self.try_estimate_hnsw_index_bytes()?
+        };
         let search_p95_latency_seconds = self
             .operational_metrics
             .search_latency_p95_seconds()
@@ -542,20 +584,40 @@ impl Store {
     }
 
     fn estimate_hnsw_index_bytes(&self) -> Result<usize, AppError> {
-        let dimension = self
-            .embedding_model
-            .lock()
-            .map_err(|_| AppError::TemporarilyUnavailable)?
+        self.hnsw_index_bytes_inner(true)
+    }
+
+    fn try_estimate_hnsw_index_bytes(&self) -> Result<usize, AppError> {
+        self.hnsw_index_bytes_inner(false)
+    }
+
+    fn hnsw_index_bytes_inner(&self, blocking: bool) -> Result<usize, AppError> {
+        let model_slot = if blocking {
+            self.embedding_model
+                .lock()
+                .map_err(|_| AppError::TemporarilyUnavailable)?
+        } else {
+            self.embedding_model
+                .try_lock()
+                .map_err(|_| AppError::TemporarilyUnavailable)?
+        };
+        let dimension = model_slot
             .as_ref()
             .map(|model| model.dimension)
             .unwrap_or(0);
+        drop(model_slot);
         if dimension == 0 {
             return Ok(0);
         }
-        let vector_connection = self
-            .vector_connection
-            .lock()
-            .map_err(|_| AppError::TemporarilyUnavailable)?;
+        let vector_connection = if blocking {
+            self.vector_connection
+                .lock()
+                .map_err(|_| AppError::TemporarilyUnavailable)?
+        } else {
+            self.vector_connection
+                .try_lock()
+                .map_err(|_| AppError::TemporarilyUnavailable)?
+        };
         let mut statement = vector_connection
             .prepare("SELECT table_name FROM information_schema.tables WHERE table_name LIKE 'vss_scope_%'")
             .map_err(storage_error)?;
@@ -1281,6 +1343,16 @@ impl Store {
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, AppError> {
         self.connection
             .lock()
+            .map_err(|_| AppError::TemporarilyUnavailable)
+    }
+
+    /// Non-blocking lock acquisition for the health path. A contended or
+    /// poisoned mutex surfaces as [`AppError::TemporarilyUnavailable`] without
+    /// parking the caller, so probes fail fast instead of queueing behind a
+    /// bulk write that holds the single-writer guard across inference.
+    fn try_lock(&self) -> Result<MutexGuard<'_, Connection>, AppError> {
+        self.connection
+            .try_lock()
             .map_err(|_| AppError::TemporarilyUnavailable)
     }
 
@@ -6902,6 +6974,101 @@ mod tests {
                 .expect("reopened metrics")
                 .last_successful_sync_at
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn receiver_side_snapshot_reports_trusted_peer_pending_and_drains_on_ack() {
+        let directory = tempdir().expect("temporary directory");
+        let cloud = Store::open(&directory.path().join("cloud.duckdb"), "cloud-stable", 100)
+            .expect("open cloud receiver replica");
+        let local = Store::open(&directory.path().join("local.duckdb"), "local-stable", 100)
+            .expect("open local replica");
+        let owner = auth("owner-a", "cue");
+        cloud
+            .save_record(&owner, record("cloud event one"), None, "")
+            .expect("save first cloud event");
+        cloud
+            .save_record(&owner, record("cloud event two"), None, "")
+            .expect("save second cloud event");
+
+        // The receiver-only direction is keyed by the trusted peer: two
+        // unacknowledged cloud-originated events report two pending.
+        let pending = cloud
+            .operational_snapshot(Some("local-stable"))
+            .expect("receiver pending metrics");
+        assert_eq!(pending.replication_queue_depth, 2);
+        assert_eq!(pending.replication_lag_events, 2);
+        assert!(pending.replication_lag_seconds >= 0);
+        // No configured peer direction still reports zero, not measured pending.
+        let unconfigured = cloud
+            .operational_snapshot(None)
+            .expect("unconfigured metrics");
+        assert_eq!(unconfigured.replication_queue_depth, 0);
+        assert_eq!(unconfigured.replication_lag_events, 0);
+        assert_eq!(unconfigured.replication_lag_seconds, 0);
+
+        // Deliver the batch to the peer twice: duplicates apply once, so the
+        // receiver-side pending count does not double.
+        let batch = cloud
+            .pending_events("local-stable", 128)
+            .expect("cloud outbound batch");
+        assert_eq!(batch.len(), 2);
+        local
+            .receive_replication_exchange("cloud-stable", 0, &batch, 128)
+            .expect("first delivery");
+        local
+            .receive_replication_exchange("cloud-stable", 0, &batch, 128)
+            .expect("duplicate delivery");
+        assert_eq!(
+            local.inbound_cursor("cloud-stable").expect("local cursor"),
+            2
+        );
+        let still_pending = cloud
+            .operational_snapshot(Some("local-stable"))
+            .expect("pending after duplicates");
+        assert_eq!(still_pending.replication_queue_depth, 2);
+        assert_eq!(still_pending.replication_lag_events, 2);
+
+        // The peer's acknowledgement drains the receiver pending count to zero.
+        cloud
+            .acknowledge_outbound("local-stable", 2)
+            .expect("acknowledge cloud events");
+        let drained = cloud
+            .operational_snapshot(Some("local-stable"))
+            .expect("drained metrics");
+        assert_eq!(drained.replication_queue_depth, 0);
+        assert_eq!(drained.replication_lag_events, 0);
+        assert_eq!(drained.replication_lag_seconds, 0);
+    }
+
+    #[test]
+    fn busy_snapshot_fails_fast_while_writer_holds_the_lock() {
+        let directory = tempdir().expect("temporary directory");
+        let store = Store::open(
+            &directory.path().join("liveness.duckdb"),
+            "liveness-replica",
+            100,
+        )
+        .expect("open store");
+        // A bulk save, backfill, or replication exchange holds the
+        // single-writer guard across synchronous embedding inference; the
+        // health path must fail fast instead of queueing behind it.
+        let _writer = store.lock().expect("hold single-writer guard");
+        let started = Instant::now();
+        let busy = store.try_operational_snapshot(None);
+        assert!(
+            matches!(busy, Err(AppError::TemporarilyUnavailable)),
+            "contended snapshot must surface busy, got {busy:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "contended snapshot must return within the probe budget"
+        );
+        drop(_writer);
+        assert!(
+            store.try_operational_snapshot(None).is_ok(),
+            "uncontended snapshot must succeed"
         );
     }
 

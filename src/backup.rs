@@ -1089,6 +1089,78 @@ mod tests {
     }
 
     #[test]
+    fn verifier_accepts_decimal_f32_representation_and_rejects_genuine_corruption() {
+        let directory = tempdir().expect("temporary directory");
+        let make = |file: &str| -> PathBuf {
+            let path = directory.path().join(file);
+            let mut memory = record("f32 decimal representation");
+            memory.confidence = 0.1;
+            memory.importance = 0.2;
+            let store = Store::open(&path, "f32-replica", 100).expect("open store");
+            store
+                .save_record(&auth("owner", "cue"), memory, None, "")
+                .expect("save record with decimal f32 values");
+            drop(store);
+            path
+        };
+
+        let clean = make("f32-clean.duckdb");
+        verify_database(&clean).expect("decimal f32 representation must verify");
+        let backup_path = directory.path().join("f32-clean.backup.duckdb");
+        let restored_path = directory.path().join("f32-clean.restored.duckdb");
+        let report = backup_database(&clean, &backup_path).expect("backup decimal f32 history");
+        let restored = restore_database(&backup_path, &restored_path, true)
+            .expect("restore decimal f32 history");
+        assert_eq!(
+            restored, report,
+            "restore must preserve verification report"
+        );
+
+        let payload_path = make("f32-payload-tamper.duckdb");
+        let connection =
+            Connection::open(&payload_path).expect("open database for payload fixture");
+        let payload: String = connection
+            .query_row("SELECT payload_json FROM mutation_log LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .expect("read payload column");
+        let tampered = payload.replace("f32 decimal", "tampered");
+        assert_ne!(tampered, payload, "payload fixture must change content");
+        connection
+            .execute("UPDATE mutation_log SET payload_json=?", params![tampered])
+            .expect("tamper payload column");
+        drop(connection);
+        assert!(
+            verify_database(&payload_path).is_err(),
+            "genuine payload corruption must still fail"
+        );
+
+        let operation_path = make("f32-operation-tamper.duckdb");
+        let connection =
+            Connection::open(&operation_path).expect("open database for operation fixture");
+        connection
+            .execute("UPDATE mutation_log SET operation='\"delete\"'", [])
+            .expect("tamper operation column");
+        drop(connection);
+        assert!(
+            verify_database(&operation_path).is_err(),
+            "genuine operation corruption must still fail"
+        );
+
+        let identity_path = make("f32-identity-tamper.duckdb");
+        let connection =
+            Connection::open(&identity_path).expect("open database for identity fixture");
+        connection
+            .execute("UPDATE mutation_log SET memory_id='tampered-memory-id'", [])
+            .expect("tamper identity column");
+        drop(connection);
+        assert!(
+            verify_database(&identity_path).is_err(),
+            "genuine identity corruption must still fail"
+        );
+    }
+
+    #[test]
     fn verifier_rejects_mutation_log_mismatch_and_invalid_replication_cursor() {
         let directory = tempdir().expect("temporary directory");
         let database = directory.path().join("tampered.duckdb");

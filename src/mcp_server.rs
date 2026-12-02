@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use http::request::Parts;
 use rmcp::{
@@ -9,6 +9,7 @@ use rmcp::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use crate::{
     auth::AuthContext,
@@ -19,11 +20,36 @@ use crate::{
 #[derive(Clone)]
 pub struct MemoryMcpServer {
     service: MemoryService,
+    admission: Arc<Semaphore>,
 }
 
 impl MemoryMcpServer {
-    pub fn new(service: MemoryService) -> Self {
-        Self { service }
+    pub fn new(service: MemoryService, admission: Arc<Semaphore>) -> Self {
+        Self { service, admission }
+    }
+
+    /// Run a blocking [`MemoryService`] call off the async workers behind a
+    /// bounded admission semaphore. Bulk semantic saves run synchronous
+    /// embedding inference while holding the single-writer store guard; without
+    /// the bound, concurrent bulk tools park every async worker and even the
+    /// lock-free liveness probe stops being served. Saturation surfaces as an
+    /// explicit `temporarily_unavailable` tool error instead of a timeout.
+    async fn dispatch<T, F>(&self, operation: F) -> Result<T, AppError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, AppError> + Send + 'static,
+    {
+        let permit = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AppError::TemporarilyUnavailable)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            operation()
+        })
+        .await
+        .map_err(|_| AppError::TemporarilyUnavailable)?
     }
 }
 
@@ -40,7 +66,9 @@ impl MemoryMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let auth = authenticated_context(&parts)?;
         let start = Instant::now();
-        let result = self.service.search(&auth, input);
+        let service = self.service.clone();
+        let op_auth = auth.clone();
+        let result = self.dispatch(move || service.search(&op_auth, input)).await;
         log_outcome(&auth, "memory_search", &result, start);
         tool_result(result)
     }
@@ -56,7 +84,9 @@ impl MemoryMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let auth = authenticated_context(&parts)?;
         let start = Instant::now();
-        let result = self.service.get(&auth, input);
+        let service = self.service.clone();
+        let op_auth = auth.clone();
+        let result = self.dispatch(move || service.get(&op_auth, input)).await;
         log_outcome(&auth, "memory_get", &result, start);
         tool_result(result)
     }
@@ -72,7 +102,9 @@ impl MemoryMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let auth = authenticated_context(&parts)?;
         let start = Instant::now();
-        let result = self.service.save(&auth, input);
+        let service = self.service.clone();
+        let op_auth = auth.clone();
+        let result = self.dispatch(move || service.save(&op_auth, input)).await;
         log_outcome(&auth, "memory_save", &result, start);
         tool_result(result)
     }
@@ -88,7 +120,9 @@ impl MemoryMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let auth = authenticated_context(&parts)?;
         let start = Instant::now();
-        let result = self.service.update(&auth, input);
+        let service = self.service.clone();
+        let op_auth = auth.clone();
+        let result = self.dispatch(move || service.update(&op_auth, input)).await;
         log_outcome(&auth, "memory_update", &result, start);
         tool_result(result)
     }
@@ -104,7 +138,9 @@ impl MemoryMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let auth = authenticated_context(&parts)?;
         let start = Instant::now();
-        let result = self.service.delete(&auth, input);
+        let service = self.service.clone();
+        let op_auth = auth.clone();
+        let result = self.dispatch(move || service.delete(&op_auth, input)).await;
         log_outcome(&auth, "memory_delete", &result, start);
         tool_result(result)
     }
@@ -343,7 +379,7 @@ mod tests {
             )
             .expect("save MCP search fixture")
             .memory;
-        let server = MemoryMcpServer::new(service);
+        let server = MemoryMcpServer::new(service, Arc::new(Semaphore::new(8)));
 
         let legacy = server
             .memory_search(
@@ -433,5 +469,32 @@ mod tests {
             )
             .await;
         assert!(missing_auth.is_err());
+    }
+
+    #[tokio::test]
+    async fn saturated_admission_returns_explicit_busy_tool_error() {
+        let directory = tempfile::tempdir().expect("temporary MCP admission database directory");
+        let path = directory.path().join("mcp-admission.duckdb");
+        let store = crate::store::Store::open(&path, "mcp-admission-replica", 100)
+            .expect("open temporary MCP admission database");
+        let service = MemoryService::new(store, vec![0x4d; 32]);
+        let auth = test_auth();
+        // Zero permits: every store dispatch is busy without executing.
+        let server = MemoryMcpServer::new(service, Arc::new(Semaphore::new(0)));
+        let busy = server
+            .memory_search(
+                Parameters(mcp_search_input(None)),
+                Extension(test_parts(Some(auth))),
+            )
+            .await
+            .expect("saturation is a tool result, not a handler error");
+        let busy_json = serde_json::to_value(busy).expect("serialize busy result");
+        assert_eq!(busy_json["isError"], serde_json::Value::Bool(true));
+        let busy_text = busy_json["content"][0]["text"]
+            .as_str()
+            .expect("busy error content");
+        let busy_value: serde_json::Value =
+            serde_json::from_str(busy_text).expect("busy error is JSON");
+        assert_eq!(busy_value["error"]["code"], "temporarily_unavailable");
     }
 }
